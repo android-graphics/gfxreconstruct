@@ -74,16 +74,16 @@ void VulkanOffscreenSwapchain::DestroySurface(PFN_vkDestroySurfaceKHR      func,
                                               const VkAllocationCallbacks* allocator)
 {}
 
-VkResult VulkanOffscreenSwapchain::CreateSwapchainKHR(VkResult                              original_result,
-                                                      PFN_vkCreateSwapchainKHR              func,
-                                                      const VulkanDeviceInfo*               device_info,
-                                                      const VkSwapchainCreateInfoKHR*       create_info,
-                                                      const VkAllocationCallbacks*          allocator,
-                                                      HandlePointerDecoder<VkSwapchainKHR>* swapchain,
-                                                      const graphics::VulkanDeviceTable*    device_table)
+VkResult VulkanOffscreenSwapchain::CreateSwapchainKHR(VkResult                                   original_result,
+                                                      PFN_vkCreateSwapchainKHR                   func,
+                                                      const VulkanDeviceInfo*                    device_info,
+                                                      const VkSwapchainCreateInfoKHR*            create_info,
+                                                      const VkAllocationCallbacks*               allocator,
+                                                      HandlePointerDecoder<VkSwapchainKHR>*      swapchain,
+                                                      const graphics::VulkanInjectedDeviceCalls& injected_calls)
 {
     GFXRECON_ASSERT(device_info);
-    device_table_ = device_table;
+    injected_calls_ = injected_calls;
 
     const format::HandleId* id               = swapchain->GetPointer();
     VkSwapchainKHR*         replay_swapchain = swapchain->GetHandlePointer();
@@ -97,7 +97,9 @@ VkResult VulkanOffscreenSwapchain::CreateSwapchainKHR(VkResult                  
     }
     swapchain_resources_[*replay_swapchain]->forced_offscreen = true;
 
-    default_queue_ = GetDeviceQueue(device_table_, device_info, default_queue_family_index_, 0);
+    // The device-queue query has no corresponding block in the capture file.
+    auto injected  = injected_calls_->Open();
+    default_queue_ = GetDeviceQueue(injected.GetTable(), device_info, default_queue_family_index_, 0);
 
     // If this option is set, a command buffer submission with a `VkFrameBoundaryEXT` must be called each time
     // `vkQueuePresentKHR` should have been called by the offscreen swapchain. So a maximum of work must be done at
@@ -268,7 +270,8 @@ VkResult VulkanOffscreenSwapchain::QueuePresentKHR(VkResult                     
         submitInfo.signalSemaphoreCount = 0;
         submitInfo.pSignalSemaphores    = nullptr;
 
-        device_table_->QueueSubmit(queue_info->handle, 1, &submitInfo, VK_NULL_HANDLE);
+        auto injected = injected_calls_->Open();
+        injected->QueueSubmit(queue_info->handle, 1, &submitInfo, VK_NULL_HANDLE);
     }
     else if (present_info->waitSemaphoreCount > 0)
     {
@@ -292,7 +295,7 @@ void VulkanOffscreenSwapchain::PresentImageAdHoc(const VulkanDeviceInfo*        
                                                  const VulkanImageInfo*                     image_info,
                                                  VulkanInstanceInfo*                        instance_info,
                                                  const graphics::VulkanInstanceTable*       instance_table,
-                                                 const graphics::VulkanDeviceTable*         device_table,
+                                                 const graphics::VulkanInjectedDeviceCalls& injected_calls,
                                                  application::Application*                  application,
                                                  const std::optional<std::array<float, 2>>& scale)
 {
@@ -301,7 +304,7 @@ void VulkanOffscreenSwapchain::PresentImageAdHoc(const VulkanDeviceInfo*        
     GFXRECON_UNREFERENCED_PARAMETER(image_info);
     GFXRECON_UNREFERENCED_PARAMETER(instance_info);
     GFXRECON_UNREFERENCED_PARAMETER(instance_table);
-    GFXRECON_UNREFERENCED_PARAMETER(device_table);
+    GFXRECON_UNREFERENCED_PARAMETER(injected_calls);
     GFXRECON_UNREFERENCED_PARAMETER(application);
     GFXRECON_UNREFERENCED_PARAMETER(scale);
 
@@ -341,7 +344,8 @@ VkResult VulkanOffscreenSwapchain::SignalSemaphoresFence(const VulkanQueueInfo* 
     {
         queue = default_queue_;
     }
-    return device_table_->QueueSubmit(queue, 1, &submit_info, fence);
+    auto injected = injected_calls_->Open();
+    return injected->QueueSubmit(queue, 1, &submit_info, fence);
 }
 
 GFXRECON_END_NAMESPACE(decode)
