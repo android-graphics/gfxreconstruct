@@ -17,7 +17,7 @@ jobs:
   check-format:
     name: "Format Check"
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
     - name: Install dependencies
       run: |
@@ -59,7 +59,7 @@ jobs:
         config:
           - {
             name: "Ubuntu GCC Release",
-            os: ubuntu-latest,
+            os: ubuntu-24.04,
             artifact: "gfxreconstruct-dev-ubuntu-gcc-release",
             test_failure_artifact: "gfxreconstruct-dev-test-failure-ubuntu-gcc-release",
             type: "release",
@@ -68,7 +68,7 @@ jobs:
           }
           - {
             name: "Ubuntu GCC Debug",
-            os: ubuntu-latest,
+            os: ubuntu-24.04,
             artifact: "gfxreconstruct-dev-ubuntu-gcc-debug",
             test_failure_artifact: "gfxreconstruct-dev-test-failure-ubuntu-gcc-debug",
             type: "debug",
@@ -323,14 +323,14 @@ jobs:
         config:
           - {
             name: "Android Debug",
-            os: ubuntu-latest,
+            os: ubuntu-24.04,
             type: "debug",
             artifact: "gfxreconstruct-dev-android-debug",
             test_failure_artifact: "gfxreconstruct-dev-test-failure-android-debug"
           }
           - {
             name: "Android Release",
-            os: ubuntu-latest,
+            os: ubuntu-24.04,
             type: "release",
             artifact: "gfxreconstruct-dev-android-release",
             test_failure_artifact: "gfxreconstruct-dev-test-failure-android-release"
