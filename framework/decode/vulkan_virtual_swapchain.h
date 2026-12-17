@@ -34,7 +34,7 @@ class VulkanVirtualSwapchain : public VulkanSwapchain
   public:
     ~VulkanVirtualSwapchain() override = default;
 
-    void CleanDeviceResources(VkDevice device, const graphics::VulkanDeviceTable* device_table) override;
+    void CleanDeviceResources(VkDevice device, const graphics::VulkanInjectedDeviceCalls* device_table) override;
 
     VkResult CreateSurface(VkResult                             original_result,
                            VulkanInstanceInfo*                  instance_info,
@@ -44,13 +44,13 @@ class VulkanVirtualSwapchain : public VulkanSwapchain
                            const graphics::VulkanInstanceTable* instance_table,
                            application::Application*            application) override;
 
-    virtual VkResult CreateSwapchainKHR(VkResult                              original_result,
-                                        PFN_vkCreateSwapchainKHR              func,
-                                        const VulkanDeviceInfo*               device_info,
-                                        const VkSwapchainCreateInfoKHR*       create_info,
-                                        const VkAllocationCallbacks*          allocator,
-                                        HandlePointerDecoder<VkSwapchainKHR>* swapchain,
-                                        const graphics::VulkanDeviceTable*    device_table) override;
+    virtual VkResult CreateSwapchainKHR(VkResult                                   original_result,
+                                        PFN_vkCreateSwapchainKHR                   func,
+                                        const VulkanDeviceInfo*                    device_info,
+                                        const VkSwapchainCreateInfoKHR*            create_info,
+                                        const VkAllocationCallbacks*               allocator,
+                                        HandlePointerDecoder<VkSwapchainKHR>*      swapchain,
+                                        const graphics::VulkanInjectedDeviceCalls& injected_calls) override;
 
     virtual void DestroySwapchainKHR(PFN_vkDestroySwapchainKHR     func,
                                      const VulkanDeviceInfo*       device_info,
@@ -125,17 +125,16 @@ class VulkanVirtualSwapchain : public VulkanSwapchain
                            const VulkanImageInfo*                     image_info,
                            VulkanInstanceInfo*                        instance_info,
                            const graphics::VulkanInstanceTable*       instance_table,
-                           const graphics::VulkanDeviceTable*         device_table,
+                           const graphics::VulkanInjectedDeviceCalls& injected_calls,
                            application::Application*                  application,
                            const std::optional<std::array<float, 2>>& scale) override;
 
-    virtual void ProcessSetSwapchainImageStateCommand(const VulkanDeviceInfo* device_info,
-                                                      VulkanSwapchainKHRInfo* swapchain_info,
-                                                      uint32_t                last_presented_image,
-                                                      const std::vector<format::SwapchainImageStateInfo>& image_info,
-                                                      const CommonObjectInfoTable& object_info_table,
-                                                      SwapchainImageTracker&       swapchain_image_tracker) override
-    {}
+    void ProcessSetSwapchainImageStateCommand(const VulkanDeviceInfo*                             device_info,
+                                              VulkanSwapchainKHRInfo*                             swapchain_info,
+                                              uint32_t                                            last_presented_image,
+                                              const std::vector<format::SwapchainImageStateInfo>& image_infos,
+                                              const CommonObjectInfoTable&                        object_info_table,
+                                              SwapchainImageTracker& swapchain_image_tracker) override;
 
   protected:
     // Structure necessary to track the necessary information related to the virtual swapchain images
@@ -162,7 +161,6 @@ class VulkanVirtualSwapchain : public VulkanSwapchain
     struct SwapchainResourceData
     {
         bool              forced_offscreen{ false };
-        bool              deferred_alloc{ false };
         std::vector<bool> image_index_transitioned;
 
         // Create a map that correlates copy command data with a queue family index.
@@ -195,7 +193,9 @@ class VulkanVirtualSwapchain : public VulkanSwapchain
                                       const VulkanSwapchainKHRInfo*           swapchain_info,
                                       std::unique_ptr<SwapchainResourceData>& swapchain_resources,
                                       uint32_t                                image_index,
-                                      uint32_t                                image_count);
+                                      uint32_t                                image_count,
+                                      VkSemaphore                             acquire_semaphore,
+                                      VkFence                                 acquire_fence);
 
     // Create an unordered map to associate the swapchain resource data with a particular Vulkan swapchain
     std::unordered_map<VkSwapchainKHR, std::unique_ptr<SwapchainResourceData>> swapchain_resources_;
@@ -235,7 +235,7 @@ class VulkanVirtualSwapchain : public VulkanSwapchain
         {
             using std::swap;
             swap(lhs.device, rhs.device);
-            swap(lhs.device_table, rhs.device_table);
+            swap(lhs.injected_calls, rhs.injected_calls);
             swap(lhs.instance_info, rhs.instance_info);
             swap(lhs.owner, rhs.owner);
             swap(lhs.command_pool, rhs.command_pool);
@@ -250,10 +250,10 @@ class VulkanVirtualSwapchain : public VulkanSwapchain
         }
 
         // required for lifetime-management
-        VkDevice                           device{ VK_NULL_HANDLE };
-        const graphics::VulkanDeviceTable* device_table{ nullptr };
-        const VulkanInstanceInfo*          instance_info{ nullptr };
-        VulkanSwapchain*                   owner{ nullptr };
+        VkDevice                                           device{ VK_NULL_HANDLE };
+        std::optional<graphics::VulkanInjectedDeviceCalls> injected_calls;
+        const VulkanInstanceInfo*                          instance_info{ nullptr };
+        VulkanSwapchain*                                   owner{ nullptr };
 
         // non-owning handle
         VkCommandPool command_pool{ VK_NULL_HANDLE };
@@ -284,8 +284,8 @@ class VulkanVirtualSwapchain : public VulkanSwapchain
         AdhocDeviceData& operator=(AdhocDeviceData&&) = delete;
 
         // required for lifetime-management
-        VkDevice                           device{ VK_NULL_HANDLE };
-        const graphics::VulkanDeviceTable* device_table{ nullptr };
+        VkDevice                                           device{ VK_NULL_HANDLE };
+        std::optional<graphics::VulkanInjectedDeviceCalls> injected_calls;
 
         // command-pool for all AdhocSwapChains
         VkCommandPool command_pool{ VK_NULL_HANDLE };

@@ -393,7 +393,7 @@ GFXR_REPLAY_PLUGIN_EXPORT GfxrReplayPluginV1* gfxrCreateReplayPluginV1(const Gfx
 
     if (plugin->renderdoc_lib_path.empty())
     {
-        GFXRECON_LOG_FATAL("RenderDoc library path is required but was not provided in plugin parameters.");
+        GFXRECON_LOG_ERROR("RenderDoc library path is required but was not provided in plugin parameters.");
         delete plugin;
         return nullptr;
     }

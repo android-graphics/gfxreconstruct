@@ -23,11 +23,13 @@
 #ifndef GFXRECON_DECODE_VULKAN_ADDRESS_REPLACER_H
 #define GFXRECON_DECODE_VULKAN_ADDRESS_REPLACER_H
 
+#include <memory>
 #include <span>
 
 #include "util/linear_hashmap.h"
 #include "decode/common_object_info_table.h"
 #include "decode/vulkan_device_address_tracker.h"
+#include "graphics/vulkan_injected_calls.h"
 #include "graphics/vulkan_semaphore_util.h"
 #include "graphics/vulkan_shader_group_handle.h"
 #include "format/platform_types.h"
@@ -38,18 +40,18 @@ GFXRECON_BEGIN_NAMESPACE(decode)
 /**
  * @brief   VulkanAddressReplacer can be used to check and potentially sanitize input-parameters for various cases.
  *
- * Important note: all internal Vulkan-API calls performed by this class are expected to be wrapped by calls to:
- * - decode::BeginInjectedCommands() / decode::EndInjectedCommands()
+ * All internal Vulkan-API calls performed by this class are replay-injected, i.e. have no corresponding
+ * block in the capture file, and are marked internally via graphics::VulkanInjectedDeviceCalls scopes.
  */
 class VulkanAddressReplacer
 {
   public:
     VulkanAddressReplacer() = default;
 
-    VulkanAddressReplacer(const VulkanDeviceInfo*              device_info,
-                          const graphics::VulkanDeviceTable*   device_table,
-                          const graphics::VulkanInstanceTable* instance_table,
-                          decode::CommonObjectInfoTable&       object_table);
+    VulkanAddressReplacer(const VulkanDeviceInfo*                    device_info,
+                          const graphics::VulkanInjectedDeviceCalls& injected_calls,
+                          const graphics::VulkanInstanceTable*       instance_table,
+                          decode::CommonObjectInfoTable&             object_table);
 
     //! prevent copying
     VulkanAddressReplacer(const VulkanAddressReplacer&) = delete;
@@ -241,12 +243,14 @@ class VulkanAddressReplacer
      * @param build_range_infos     provided array of VkAccelerationStructureBuildRangeInfoKHR*
      * @param address_tracker       reference to a VulkanDeviceAddressTracker, used for mapping device-addresses
      *                              and potentially update tracked information
+     * @param clone_command_buffers command buffers that also record this build, e.g. dump-resources clones
      */
     void ProcessCmdBuildAccelerationStructuresKHR(const VulkanCommandBufferInfo*               command_buffer_info,
                                                   uint32_t                                     info_count,
                                                   VkAccelerationStructureBuildGeometryInfoKHR* build_geometry_infos,
                                                   VkAccelerationStructureBuildRangeInfoKHR**   build_range_infos,
-                                                  decode::VulkanDeviceAddressTracker&          address_tracker);
+                                                  decode::VulkanDeviceAddressTracker&          address_tracker,
+                                                  std::span<const VkCommandBuffer> clone_command_buffers = {});
 
     /**
      * @brief   ProcessCmdCopyAccelerationStructuresKHR will check
@@ -429,8 +433,8 @@ class VulkanAddressReplacer
         buffer_context_t           storage = {};
         buffer_context_t           scratch = {};
 
-        VkDevice                              device     = VK_NULL_HANDLE;
-        PFN_vkDestroyAccelerationStructureKHR destroy_fn = nullptr;
+        VkDevice                                           device = VK_NULL_HANDLE;
+        std::optional<graphics::VulkanInjectedDeviceCalls> injected_calls;
         ~acceleration_structure_asset_t();
     };
 
@@ -445,17 +449,14 @@ class VulkanAddressReplacer
     struct submit_asset_t
     {
         // members required for cleanup
-        VkDevice      device       = VK_NULL_HANDLE;
-        VkCommandPool command_pool = VK_NULL_HANDLE;
+        VkDevice                                           device       = VK_NULL_HANDLE;
+        VkCommandPool                                      command_pool = VK_NULL_HANDLE;
+        std::optional<graphics::VulkanInjectedDeviceCalls> injected_calls;
 
         // actual payload
-        VkCommandBuffer command_buffer   = VK_NULL_HANDLE;
-        VkFence         fence            = VK_NULL_HANDLE;
+        VkCommandBuffer           command_buffer = VK_NULL_HANDLE;
+        VkFence                   fence          = VK_NULL_HANDLE;
         graphics::VulkanSemaphore signal_semaphore{ VK_NULL_HANDLE };
-
-        PFN_vkDestroyFence       destroy_fence_fn        = nullptr;
-        PFN_vkFreeCommandBuffers free_command_buffers_fn = nullptr;
-        PFN_vkDestroySemaphore   destroy_semaphore_fn    = nullptr;
 
         submit_asset_t()                      = default;
         submit_asset_t(const submit_asset_t&) = delete;
@@ -471,10 +472,12 @@ class VulkanAddressReplacer
 
     void update_global_hashmap(VkCommandBuffer command_buffer);
 
+    //! records the replacement into command_buffer_info's command buffer and into each of clone_command_buffers
     void run_compute_replace(const VulkanCommandBufferInfo*    command_buffer_info,
                              const std::span<VkDeviceAddress>  addresses,
                              const VulkanDeviceAddressTracker& address_tracker,
-                             VkPipelineStageFlags              sync_stage);
+                             VkPipelineStageFlags              sync_stage,
+                             std::span<const VkCommandBuffer>  clone_command_buffers = {});
 
     [[nodiscard]] bool create_buffer(buffer_context_t&  buffer_context,
                                      size_t             num_bytes,
@@ -500,7 +503,9 @@ class VulkanAddressReplacer
     bool swap_acceleration_structure_handle(VkAccelerationStructureKHR&               handle,
                                             const decode::VulkanDeviceAddressTracker& address_tracker);
 
-    const graphics::VulkanDeviceTable*                             device_table_              = nullptr;
+    // unique_ptr (rather than std::optional) so the defaulted move disengages
+    // the moved-from replacer, whose destructor then skips teardown.
+    std::unique_ptr<graphics::VulkanInjectedDeviceCalls>           device_table_;
     decode::CommonObjectInfoTable*                                 object_table_              = nullptr;
     VkPhysicalDeviceMemoryProperties                               capture_memory_properties_ = {};
     std::optional<VkPhysicalDeviceRayTracingPipelinePropertiesKHR> capture_ray_properties_{}, replay_ray_properties_{};

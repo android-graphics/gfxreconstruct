@@ -36,7 +36,7 @@
 #include "decode/vulkan_object_info.h"
 #include "decode/common_object_info_table.h"
 #include "decode/vulkan_replay_options.h"
-#include "decode/vulkan_command_splitter.h"
+#include "decode/vulkan_command_buffer_util.h"
 #include "decode/vulkan_resource_allocator.h"
 #include "decode/vulkan_submit_job.h"
 #include "decode/vulkan_swapchain.h"
@@ -89,8 +89,6 @@ class VulkanReplayConsumerBase : public VulkanConsumer
     {
         gfxrecon::util::filepath::CheckReplayerName(info_record.AppName);
     }
-
-    void SetFatalErrorHandler(std::function<void(const char*)> handler);
 
     void SetFpsInfo(graphics::FpsInfo* fps_info) { fps_info_ = fps_info; }
 
@@ -253,6 +251,11 @@ class VulkanReplayConsumerBase : public VulkanConsumer
     const graphics::VulkanInstanceTable* GetInstanceTable(const void* handle) const;
 
     const graphics::VulkanDeviceTable* GetDeviceTable(const void* handle) const;
+
+    // Handle for the replay-injected device calls of `handle`'s device, built
+    // from the registered device table, which must exist.
+    graphics::VulkanInjectedDeviceCalls GetInjectedDeviceCalls(const void* handle) const;
+
     void AddImageHandle(format::HandleId parent_id, format::HandleId id, VkImage handle, VulkanImageInfo&& initial_info)
     {
         AddHandle<VulkanImageInfo>(
@@ -1766,8 +1769,6 @@ class VulkanReplayConsumerBase : public VulkanConsumer
     //// End recapture members
 
   private:
-    void RaiseFatalError(const char* message) const;
-
     void InitializeLoader();
 
     void AddInstanceTable(VkInstance instance);
@@ -1895,7 +1896,7 @@ class VulkanReplayConsumerBase : public VulkanConsumer
     decode::VulkanDeviceAddressTracker& GetDeviceAddressTracker(const decode::VulkanDeviceInfo* device_info);
     decode::VulkanAddressReplacer&      GetDeviceAddressReplacer(const decode::VulkanDeviceInfo* device_info);
     VulkanFrameWarmUp&                  GetDeviceFrameWarmUp(const VulkanDeviceInfo* device_info);
-    VulkanCommandSplitter&              GetDeviceCommandSplitter(const VulkanDeviceInfo* device_info);
+    VulkanCommandBufferUtil&            GetDeviceCommandBufferUtil(const VulkanDeviceInfo* device_info);
     VulkanSubmitJobExecutor&            GetDeviceSubmitJobExecutor(const VulkanDeviceInfo* device_info);
 
     /**
@@ -2050,7 +2051,6 @@ class VulkanReplayConsumerBase : public VulkanConsumer
     graphics::InstanceDispatchTablesMap                                      instance_tables_;
     graphics::DeviceDispatchTablesMap                                        device_tables_;
     std::unordered_map<format::HandleId, format::HandleId>                   device_phy_id_map_;
-    std::function<void(const char*)>                                         fatal_error_handler_;
     std::shared_ptr<application::Application>                                application_;
     CommonObjectInfoTable*                                                   object_info_table_;
     bool                                                                     loading_trim_state_;
@@ -2066,7 +2066,7 @@ class VulkanReplayConsumerBase : public VulkanConsumer
     VulkanPerDeviceAddressTrackers    device_address_trackers_;
     VulkanPerDeviceAddressReplacers   device_address_replacers_;
     VulkanPerDeviceFrameWarmUp        device_frame_warmups_;
-    VulkanPerDeviceCommandSplitters   device_command_splitters_;
+    VulkanPerDeviceCommandBufferUtils device_command_buffer_utils_;
     VulkanPerDeviceSubmitJobExecutors device_submit_job_executors_;
 
     util::ThreadPool main_thread_queue_;

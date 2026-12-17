@@ -34,6 +34,7 @@
 #include "decode/vulkan_address_replacer.h"
 #include "decode/vulkan_enum_util.h"
 #include "encode/capture_manager.h"
+#include "graphics/vulkan_injected_calls.h"
 
 #if defined(GFXRECON_ENABLE_VULKAN)
 #include "encode/vulkan_capture_manager.h"
@@ -250,6 +251,10 @@ VulkanReplayConsumerBase::VulkanReplayConsumerBase(std::shared_ptr<application::
     swapchain_options.present_mode_option                = options_.present_mode_option;
     swapchain_->SetOptions(swapchain_options);
 
+    // Enable/disable debug-utils labels around replay-injected commands (--annotate-injected-commands).
+    // This is a process-wide flag read by VulkanInjectedDeviceCalls at each injection site.
+    graphics::SetAnnotateInjectedCommands(options_.annotate_injected_commands);
+
     if (options_.enable_debug_device_lost)
     {
         GFXRECON_LOG_WARNING("This debugging feature has not been implemented for Vulkan.");
@@ -289,7 +294,6 @@ VulkanReplayConsumerBase::VulkanReplayConsumerBase(std::shared_ptr<application::
                 GFXRECON_LOG_FATAL("Could not open pipeline cache file '%s'. Error: '%s'",
                                    options_.save_pipeline_cache_filename.c_str(),
                                    strerror(error));
-                exit(-1);
             }
             util::platform::FileClose(file);
         }
@@ -318,7 +322,7 @@ VulkanReplayConsumerBase::~VulkanReplayConsumerBase()
 
     // free replacer internal vulkan-resources
     device_address_replacers_.clear();
-    device_command_splitters_.clear();
+    device_command_buffer_utils_.clear();
 
     // free frame warm up resources
     device_frame_warmups_.clear();
@@ -336,12 +340,9 @@ VulkanReplayConsumerBase::~VulkanReplayConsumerBase()
         assert(info != nullptr);
         VkDevice device = info->handle;
 
-        auto device_table = GetDeviceTable(device);
-        assert(device_table != nullptr);
-
         if (screenshot_handler_ != nullptr)
         {
-            screenshot_handler_->DestroyDeviceResources(device, device_table);
+            screenshot_handler_->DestroyDeviceResources(device, GetInjectedDeviceCalls(device));
         }
     });
 
@@ -350,7 +351,7 @@ VulkanReplayConsumerBase::~VulkanReplayConsumerBase()
         false,
         true,
         [this](const void* handle) { return GetInstanceTable(handle); },
-        [this](const void* handle) { return GetDeviceTable(handle); },
+        [this](const void* handle) { return GetInjectedDeviceCalls(handle); },
         swapchain_.get());
 
     swapchain_->Clean();
@@ -361,11 +362,7 @@ VulkanReplayConsumerBase::~VulkanReplayConsumerBase()
 
     // Finally destroy vkInstances
     object_cleanup::FreeAllLiveInstances(
-        object_info_table_,
-        false,
-        true,
-        [this](const void* handle) { return GetInstanceTable(handle); },
-        [this](const void* handle) { return GetDeviceTable(handle); });
+        object_info_table_, false, true, [this](const void* handle) { return GetInstanceTable(handle); });
 
     if (loader_handle_ != nullptr)
     {
@@ -382,10 +379,9 @@ void VulkanReplayConsumerBase::WaitDevicesIdle()
         assert(info != nullptr);
         VkDevice device = info->handle;
 
-        auto device_table = GetDeviceTable(device);
-        assert(device_table != nullptr);
-
-        device_table->DeviceWaitIdle(device);
+        auto device_table = GetInjectedDeviceCalls(device);
+        auto injected     = device_table.Open();
+        injected->DeviceWaitIdle(device);
     });
 }
 
@@ -525,7 +521,8 @@ void VulkanReplayConsumerBase::ProcessFillMemoryCommand(uint64_t       memory_id
 
                 VulkanDeviceInfo* device_info  = object_info_table_->GetVkDeviceInfo(buffer_info.device_id);
                 VkDevice          device       = device_info->handle;
-                auto              device_table = GetDeviceTable(device);
+                auto              device_table = GetInjectedDeviceCalls(device);
+                auto              injected     = device_table.Open();
                 auto physical_device_info      = object_info_table_->GetVkPhysicalDeviceInfo(device_info->parent_id);
                 auto memory_properties         = &physical_device_info->capture_memory_properties;
 
@@ -538,7 +535,7 @@ void VulkanReplayConsumerBase::ProcessFillMemoryCommand(uint64_t       memory_id
                 properties.pNext = &format_properties;
 
                 if (vk_result == VK_SUCCESS)
-                    vk_result = device_table->GetAndroidHardwareBufferPropertiesANDROID(
+                    vk_result = injected->GetAndroidHardwareBufferPropertiesANDROID(
                         device, buffer_info.hardware_buffer, &properties);
 
                 // External format data cannot be refilled at replay time, therefore we expect format to be defined.
@@ -593,7 +590,7 @@ void VulkanReplayConsumerBase::ProcessFillMemoryCommand(uint64_t       memory_id
 
                 VkImage ahb_image = VK_NULL_HANDLE;
                 if (vk_result == VK_SUCCESS)
-                    vk_result = device_table->CreateImage(device, &image_info, nullptr, &ahb_image);
+                    vk_result = injected->CreateImage(device, &image_info, nullptr, &ahb_image);
 
                 VkImportAndroidHardwareBufferInfoANDROID import_ahb_info = {};
                 import_ahb_info.sType  = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID;
@@ -626,10 +623,10 @@ void VulkanReplayConsumerBase::ProcessFillMemoryCommand(uint64_t       memory_id
 
                 VkDeviceMemory image_memory = VK_NULL_HANDLE;
                 if (vk_result == VK_SUCCESS)
-                    vk_result = device_table->AllocateMemory(device, &memory_allocate_info, nullptr, &image_memory);
+                    vk_result = injected->AllocateMemory(device, &memory_allocate_info, nullptr, &image_memory);
 
                 if (vk_result == VK_SUCCESS)
-                    vk_result = device_table->BindImageMemory(device, ahb_image, image_memory, 0);
+                    vk_result = injected->BindImageMemory(device, ahb_image, image_memory, 0);
 
                 ProcessBeginResourceInitCommand(buffer_info.device_id, size, size);
 
@@ -665,8 +662,8 @@ void VulkanReplayConsumerBase::ProcessFillMemoryCommand(uint64_t       memory_id
 
                 ProcessEndResourceInitCommand(buffer_info.device_id);
 
-                device_table->FreeMemory(device, image_memory, nullptr);
-                device_table->DestroyImage(device, ahb_image, nullptr);
+                injected->FreeMemory(device, image_memory, nullptr);
+                injected->DestroyImage(device, ahb_image, nullptr);
 
                 if (vk_result != VK_SUCCESS)
                     GFXRECON_LOG_ERROR("Failed to copy data to AHardwareBuffer that is not cpu readable");
@@ -1084,9 +1081,6 @@ void VulkanReplayConsumerBase::ProcessBeginResourceInitCommand(format::HandleId 
         auto allocator = device_info->allocator.get();
         GFXRECON_ASSERT(allocator != nullptr);
 
-        auto table = GetDeviceTable(device);
-        GFXRECON_ASSERT(table != nullptr);
-
         VkPhysicalDevice physical_device = device_info->parent;
         GFXRECON_ASSERT(physical_device != VK_NULL_HANDLE);
 
@@ -1115,7 +1109,7 @@ void VulkanReplayConsumerBase::ProcessBeginResourceInitCommand(format::HandleId 
                                                                                         memory_properties,
                                                                                         have_shader_stencil_write,
                                                                                         allocator,
-                                                                                        table);
+                                                                                        GetInjectedDeviceCalls(device));
     }
 }
 
@@ -1418,7 +1412,6 @@ void VulkanReplayConsumerBase::SetupForRecapture(PFN_vkGetInstanceProcAddr get_i
     gfxrecon::encode::CommonCaptureManager::SetInitializeLog(false);
 
     gfxrecon::encode::CommonCaptureManager::SetDefaultUniqueIdOffset(kRecaptureHandleIdOffset);
-    gfxrecon::encode::CommonCaptureManager::SetForceDefaultUniqueId(false);
 #endif // GFXRECON_ENABLE_VULKAN
 }
 
@@ -1456,24 +1449,6 @@ void VulkanReplayConsumerBase::ClearRecaptureHandleIds()
     }
 }
 
-void VulkanReplayConsumerBase::SetFatalErrorHandler(std::function<void(const char*)> handler)
-{
-    fatal_error_handler_ = handler;
-    if (resource_dumper_)
-    {
-        resource_dumper_->DumpResourcesSetFatalErrorHandler(handler);
-    }
-}
-
-void VulkanReplayConsumerBase::RaiseFatalError(const char* message) const
-{
-    // TODO: Should there be a default action if no error handler has been provided?
-    if (fatal_error_handler_ != nullptr)
-    {
-        fatal_error_handler_(message);
-    }
-}
-
 void VulkanReplayConsumerBase::InitializeLoader()
 {
     loader_handle_ = graphics::InitializeLoader(getenv("GFXRECON_VULKAN_LIBRARY_PATH"));
@@ -1496,7 +1471,6 @@ void VulkanReplayConsumerBase::InitializeLoader()
         GFXRECON_LOG_FATAL("Failed to load Vulkan runtime library; please ensure that the path to the Vulkan "
                            "loader (eg. %s) has been added to the appropriate system path",
                            graphics::kLoaderLibNames[0].c_str());
-        RaiseFatalError("Failed to load Vulkan runtime library");
     }
 }
 
@@ -1541,6 +1515,17 @@ const graphics::VulkanDeviceTable* VulkanReplayConsumerBase::GetDeviceTable(cons
     auto table = device_tables_.find(graphics::GetVulkanDispatchKey(handle));
     assert(table != device_tables_.end());
     return (table != device_tables_.end()) ? &table->second : nullptr;
+}
+
+graphics::VulkanInjectedDeviceCalls VulkanReplayConsumerBase::GetInjectedDeviceCalls(const void* handle) const
+{
+    const graphics::VulkanDeviceTable* raw_table = GetDeviceTable(handle);
+    if (raw_table == nullptr)
+    {
+        GFXRECON_LOG_FATAL("Could not find device table for object %p", handle);
+    }
+
+    return graphics::VulkanInjectedDeviceCalls(raw_table);
 }
 
 void* VulkanReplayConsumerBase::PreProcessExternalObject(uint64_t          object_id,
@@ -1650,7 +1635,6 @@ void VulkanReplayConsumerBase::CheckResult(const char*                func_name,
                 // replay to attempt to continue for the case where an application may have queried for formats that it
                 // did not use.
                 GFXRECON_LOG_FATAL("%s. Replay cannot continue.", log_str);
-                RaiseFatalError(enumutil::GetResultDescription(replay));
             }
             else
             {
@@ -2389,130 +2373,12 @@ void VulkanReplayConsumerBase::InitializeResourceAllocator(const VulkanPhysicalD
     auto device_table   = GetDeviceTable(device);
     assert((instance_table != nullptr) && (device_table != nullptr));
 
-    VulkanResourceAllocator::Functions functions;
-    functions.get_physical_device_properties        = instance_table->GetPhysicalDeviceProperties;
-    functions.get_physical_device_memory_properties = instance_table->GetPhysicalDeviceMemoryProperties;
-    functions.get_instance_proc_addr                = instance_table->GetInstanceProcAddr;
-
-    functions.allocate_memory                       = device_table->AllocateMemory;
-    functions.free_memory                           = device_table->FreeMemory;
-    functions.get_device_memory_commitment          = device_table->GetDeviceMemoryCommitment;
-    functions.map_memory                            = device_table->MapMemory;
-    functions.unmap_memory                          = device_table->UnmapMemory;
-    functions.flush_memory_ranges                   = device_table->FlushMappedMemoryRanges;
-    functions.invalidate_memory_ranges              = device_table->InvalidateMappedMemoryRanges;
-    functions.create_buffer                         = device_table->CreateBuffer;
-    functions.destroy_buffer                        = device_table->DestroyBuffer;
-    functions.get_buffer_memory_requirements        = device_table->GetBufferMemoryRequirements;
-    functions.bind_buffer_memory                    = device_table->BindBufferMemory;
-    functions.create_image                          = device_table->CreateImage;
-    functions.destroy_image                         = device_table->DestroyImage;
-    functions.get_image_memory_requirements         = device_table->GetImageMemoryRequirements;
-    functions.get_image_subresource_layout          = device_table->GetImageSubresourceLayout;
-    functions.bind_image_memory                     = device_table->BindImageMemory;
-    functions.get_device_proc_addr                  = device_table->GetDeviceProcAddr;
-    functions.get_device_queue                      = device_table->GetDeviceQueue;
-    functions.create_command_pool                   = device_table->CreateCommandPool;
-    functions.allocate_command_buffers              = device_table->AllocateCommandBuffers;
-    functions.begin_command_buffer                  = device_table->BeginCommandBuffer;
-    functions.cmd_copy_buffer                       = device_table->CmdCopyBuffer;
-    functions.cmd_copy_buffer_to_image              = device_table->CmdCopyBufferToImage;
-    functions.end_command_buffer                    = device_table->EndCommandBuffer;
-    functions.queue_submit                          = device_table->QueueSubmit;
-    functions.queue_wait_idle                       = device_table->QueueWaitIdle;
-    functions.reset_command_buffer                  = device_table->ResetCommandBuffer;
-    functions.free_command_buffers                  = device_table->FreeCommandBuffers;
-    functions.destroy_command_pool                  = device_table->DestroyCommandPool;
-    functions.create_video_session                  = device_table->CreateVideoSessionKHR;
-    functions.destroy_video_session                 = device_table->DestroyVideoSessionKHR;
-    functions.bind_video_session_memory             = device_table->BindVideoSessionMemoryKHR;
-    functions.get_video_session_memory_requirements = device_table->GetVideoSessionMemoryRequirementsKHR;
-    if (physical_device_info->parent_info.api_version >= VK_MAKE_VERSION(1, 4, 0))
-    {
-        functions.map_memory2   = device_table->MapMemory2;
-        functions.unmap_memory2 = device_table->UnmapMemory2;
-    }
-    else
-    {
-        functions.map_memory2   = device_table->MapMemory2KHR;
-        functions.unmap_memory2 = device_table->UnmapMemory2KHR;
-    }
-    functions.set_device_memory_priority            = device_table->SetDeviceMemoryPriorityEXT;
-    functions.get_memory_remote_address_nv          = device_table->GetMemoryRemoteAddressNV;
-    functions.create_acceleration_structure_nv      = device_table->CreateAccelerationStructureNV;
-    functions.destroy_acceleration_structure_nv     = device_table->DestroyAccelerationStructureNV;
-    functions.bind_acceleration_structure_memory_nv = device_table->BindAccelerationStructureMemoryNV;
-    functions.get_acceleration_structure_memory_requirements_nv =
-        device_table->GetAccelerationStructureMemoryRequirementsNV;
-    functions.queue_bind_sparse                           = device_table->QueueBindSparse;
-    functions.create_semaphore                            = device_table->CreateSemaphore;
-    functions.destroy_semaphore                           = device_table->DestroySemaphore;
-    functions.get_memory_fd                               = device_table->GetMemoryFdKHR;
-    functions.get_device_memory_opaque_capture_address    = device_table->GetDeviceMemoryOpaqueCaptureAddressKHR;
-    functions.get_physical_device_queue_family_properties = instance_table->GetPhysicalDeviceQueueFamilyProperties;
-    functions.set_debug_utils_object_name                 = instance_table->SetDebugUtilsObjectNameEXT;
-    functions.set_debug_utils_object_tag                  = instance_table->SetDebugUtilsObjectTagEXT;
-    functions.get_android_hardware_buffer_properties      = device_table->GetAndroidHardwareBufferPropertiesANDROID;
-    functions.create_fence                                = device_table->CreateFence;
-    functions.wait_for_fences                             = device_table->WaitForFences;
-    functions.destroy_fence                               = device_table->DestroyFence;
-
-    if (physical_device_info->parent_info.api_version >= VK_MAKE_VERSION(1, 1, 0))
-    {
-        functions.get_physical_device_memory_properties2 = instance_table->GetPhysicalDeviceMemoryProperties2;
-        functions.get_buffer_memory_requirements2        = device_table->GetBufferMemoryRequirements2;
-        functions.get_image_memory_requirements2         = device_table->GetImageMemoryRequirements2;
-        functions.bind_buffer_memory2                    = device_table->BindBufferMemory2;
-        functions.bind_image_memory2                     = device_table->BindImageMemory2;
-    }
-    else
-    {
-        const auto& instance_extensions = physical_device_info->parent_info.enabled_extensions;
-
-        if (std::find(instance_extensions.begin(),
-                      instance_extensions.end(),
-                      VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME) != instance_extensions.end())
-        {
-            functions.get_physical_device_memory_properties2 = instance_table->GetPhysicalDeviceMemoryProperties2KHR;
-        }
-
-        if (std::find(enabled_device_extensions.begin(),
-                      enabled_device_extensions.end(),
-                      VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME) != enabled_device_extensions.end())
-        {
-            functions.get_buffer_memory_requirements2 = device_table->GetBufferMemoryRequirements2KHR;
-            functions.get_image_memory_requirements2  = device_table->GetImageMemoryRequirements2KHR;
-        }
-
-        if (std::find(enabled_device_extensions.begin(),
-                      enabled_device_extensions.end(),
-                      VK_KHR_BIND_MEMORY_2_EXTENSION_NAME) != enabled_device_extensions.end())
-        {
-            functions.bind_buffer_memory2 = device_table->BindBufferMemory2KHR;
-            functions.bind_image_memory2  = device_table->BindImageMemory2KHR;
-        }
-    }
-
-    auto replay_device_info = physical_device_info->replay_device_info;
-    assert(replay_device_info->memory_properties);
-
-    VkResult result = allocator->Initialize(std::min(physical_device_info->parent_info.api_version,
-                                                     physical_device_info->replay_device_info->properties->apiVersion),
-                                            physical_device_info->parent,
-                                            physical_device_info->handle,
-                                            device,
-                                            device_create_info,
-                                            enabled_device_extensions,
-                                            physical_device_info->capture_device_type,
-                                            physical_device_info->capture_memory_properties,
-                                            *replay_device_info->memory_properties,
-                                            functions);
+    VkResult result = allocator->Initialize(
+        physical_device_info, device, device_create_info, enabled_device_extensions, *instance_table, device_table);
 
     if (result < 0)
     {
         GFXRECON_LOG_FATAL("Failed to initialize memory allocator.  Replay cannot continue.");
-        RaiseFatalError(
-            "Replay has encountered a fatal error and cannot continue (failed to initialize memory allocator)");
     }
 }
 
@@ -2783,7 +2649,7 @@ void VulkanReplayConsumerBase::WriteScreenshots(const Decoded_VkPresentInfoKHR* 
                     screenshot_handler_->WriteImage(
                         num_layers > 1 ? filename_prefix + "_layer_" + std::to_string(layer) : filename_prefix,
                         device_info,
-                        GetDeviceTable(device_info->handle),
+                        GetInjectedDeviceCalls(device_info->handle),
                         memory_properties,
                         device_info->allocator.get(),
                         image,
@@ -2811,13 +2677,16 @@ bool VulkanReplayConsumerBase::CheckCommandBufferInfoForFrameBoundary(
         {
             VulkanDeviceInfo* device_info = object_info_table_->GetVkDeviceInfo(command_buffer_info->parent_id);
 
-            auto instance_table = GetInstanceTable(device_info->parent);
-            GFXRECON_ASSERT(instance_table != nullptr);
-
-            // TODO: This should be stored in the VulkanDeviceInfo structure to avoid the need for frequent
-            // queries.
             VkPhysicalDeviceMemoryProperties memory_properties;
-            instance_table->GetPhysicalDeviceMemoryProperties(device_info->parent, &memory_properties);
+            {
+                util::MarkInjectedCommandsHelper mark_injected_commands_helper;
+                auto                             instance_table = GetInstanceTable(device_info->parent);
+                GFXRECON_ASSERT(instance_table != nullptr);
+
+                // TODO: This should be stored in the VulkanDeviceInfo structure to avoid the need for frequent
+                // queries.
+                instance_table->GetPhysicalDeviceMemoryProperties(device_info->parent, &memory_properties);
+            }
 
             for (size_t i = 0; i < command_buffer_info->frame_buffer_ids.size(); ++i)
             {
@@ -2865,7 +2734,7 @@ bool VulkanReplayConsumerBase::CheckCommandBufferInfoForFrameBoundary(
                     screenshot_handler_->WriteImage(
                         filename_prefix,
                         device_info,
-                        GetDeviceTable(device_info->handle),
+                        GetInjectedDeviceCalls(device_info->handle),
                         memory_properties,
                         device_info->allocator.get(),
                         image_info->handle,
@@ -2895,11 +2764,14 @@ bool VulkanReplayConsumerBase::CheckPNextChainForFrameBoundary(const VulkanDevic
         return false;
     }
 
-    auto instance_table = GetInstanceTable(device_info->parent);
-    GFXRECON_ASSERT(instance_table != nullptr);
-
     VkPhysicalDeviceMemoryProperties memory_properties;
-    instance_table->GetPhysicalDeviceMemoryProperties(device_info->parent, &memory_properties);
+    {
+        util::MarkInjectedCommandsHelper mark_injected_commands_helper;
+        auto                             instance_table = GetInstanceTable(device_info->parent);
+        GFXRECON_ASSERT(instance_table != nullptr);
+
+        instance_table->GetPhysicalDeviceMemoryProperties(device_info->parent, &memory_properties);
+    }
 
     if (screenshot_handler_->IsScreenshotFrame())
     {
@@ -2928,7 +2800,7 @@ bool VulkanReplayConsumerBase::CheckPNextChainForFrameBoundary(const VulkanDevic
 
             screenshot_handler_->WriteImage(filename_prefix,
                                             device_info,
-                                            GetDeviceTable(device_info->handle),
+                                            GetInjectedDeviceCalls(device_info->handle),
                                             memory_properties,
                                             device_info->allocator.get(),
                                             image_info->handle,
@@ -3156,6 +3028,12 @@ void VulkanReplayConsumerBase::ModifyCreateInstanceInfo(
             GFXRECON_LOG_WARNING("Failed to create debug utils callback. VK_EXT_debug_utils extension is not available "
                                  "for the replay instance.");
 
+            if (options_.annotate_injected_commands)
+            {
+                GFXRECON_LOG_WARNING("--annotate-injected-commands was requested but VK_EXT_debug_utils is not "
+                                     "available for the replay instance; injected commands will not be labeled.");
+            }
+
             if (ext_debug_utils_it != modified_extensions.end())
             {
                 GFXRECON_LOG_INFO("VK_EXT_debug_utils was queried by the application but is not available on the "
@@ -3334,13 +3212,12 @@ VulkanReplayConsumerBase::OverrideCreateInstance(VkResult original_result,
         // emitted during calls that _aren't_ vkCreateInstance()/vkDestroyInstance()
         if (create_state.messenger_create_info.pfnUserCallback != nullptr)
         {
-            util::BeginInjectedCommands();
+            util::MarkInjectedCommandsHelper mark_injected_commands_helper;
             GetInstanceTable(*replay_instance)
                 ->CreateDebugUtilsMessengerEXT(*replay_instance,
                                                &create_state.messenger_create_info,
                                                GetAllocationCallbacks(pAllocator),
                                                &instance_info->debug_messenger);
-            util::EndInjectedCommands();
         }
     }
 
@@ -3352,9 +3229,10 @@ void VulkanReplayConsumerBase::OverrideDestroyInstance(
     const VulkanInstanceInfo*                                  instance_info,
     const StructPointerDecoder<Decoded_VkAllocationCallbacks>* pAllocator)
 {
-    util::BeginInjectedCommands();
-    DestroyInternalInstanceResources(instance_info);
-    util::EndInjectedCommands();
+    {
+        util::MarkInjectedCommandsHelper mark_injected_commands_helper;
+        DestroyInternalInstanceResources(instance_info);
+    }
 
     VkInstance instance = instance_info->handle;
     func(instance, GetAllocationCallbacks(pAllocator));
@@ -3513,6 +3391,27 @@ void VulkanReplayConsumerBase::ModifyCreateDeviceInfo(
         // Fake VK_GOOGLE_display_timing if requested, but not supported
         sanitize_faked_extension(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
 
+        if (options_.serialize_queue_submissions || options_.isolate_render_passes)
+        {
+            if (graphics::feature_util::IsSupportedExtension(available_extensions,
+                                                             VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME))
+            {
+                if (!graphics::feature_util::IsSupportedExtension(modified_extensions,
+                                                                  VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME))
+                {
+                    // Make sure to add the timeline semaphore extension name to the list of modified extensions.
+                    // This is necessary for enabling the necessary features by EnableRequiredPhysicalDeviceFeatures.
+                    modified_extensions.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+                }
+            }
+            else
+            {
+                GFXRECON_LOG_ERROR("--serialize-queue-submissions or --isolate-render-passes was enabled, but the "
+                                   "replay device does not support timeline semaphores.");
+                std::abort();
+            }
+        }
+
         if (options_.remove_unsupported_features)
         {
             graphics::feature_util::RemoveUnsupportedExtensions(available_extensions, &modified_extensions);
@@ -3599,11 +3498,24 @@ VkResult VulkanReplayConsumerBase::PostCreateDeviceUpdateState(VulkanPhysicalDev
         table->GetPhysicalDeviceMemoryProperties(physical_device, &replay_device_info->memory_properties.value());
     }
 
+    if (replay_device_info->properties == std::nullopt)
+    {
+        // Properties weren't queried before device creation, so retrieve them now.
+        replay_device_info->properties = VkPhysicalDeviceProperties();
+        table->GetPhysicalDeviceProperties(physical_device, &replay_device_info->properties.value());
+    }
+
     auto allocator = options_.create_resource_allocator();
 
     std::vector<std::string> enabled_extensions(create_state.modified_create_info.ppEnabledExtensionNames,
                                                 create_state.modified_create_info.ppEnabledExtensionNames +
                                                     create_state.modified_create_info.enabledExtensionCount);
+
+    // Track the effective device version and enabled extensions for selecting core vs extension entry point flavors.
+    device_info->version_extension_info.api_version =
+        std::min(physical_device_info->parent_info.api_version, replay_device_info->properties->apiVersion);
+    device_info->version_extension_info.enabled_extensions = enabled_extensions;
+
     InitializeResourceAllocator(
         physical_device_info, replay_device, create_state.modified_create_info, enabled_extensions, allocator);
 
@@ -3755,23 +3667,21 @@ void VulkanReplayConsumerBase::OverrideDestroyDevice(
     if (device_info != nullptr && device_info->duplicate_source_id == format::kNullHandleId)
     {
         device                  = device_info->handle;
-        const auto device_table = GetDeviceTable(device);
+        const auto device_table = GetInjectedDeviceCalls(device);
 
         if (screenshot_handler_ != nullptr)
         {
-            util::BeginInjectedCommands();
             screenshot_handler_->DestroyDeviceResources(device, device_table);
-            util::EndInjectedCommands();
         }
 
         // free replacer internal vulkan-resources for the device
         device_address_replacers_.erase(device_info);
 
-        device_command_splitters_.erase(device_info);
+        device_command_buffer_utils_.erase(device_info);
 
         // free potential swapchain-resources for the device
         GFXRECON_ASSERT(swapchain_)
-        swapchain_->CleanDeviceResources(device_info->handle, device_table);
+        swapchain_->CleanDeviceResources(device_info->handle, &device_table);
 
         // free frame warm up resources before the device is destroyed
         device_frame_warmups_.erase(device_info);
@@ -4289,10 +4199,9 @@ VkResult VulkanReplayConsumerBase::OverrideGetFenceStatus(PFN_vkGetFenceStatus  
     {
         // Replay is usually faster than the original application, so there is a good chance the fence is still not
         // ready. In this case, we make sure the fence is signaled by waiting for it.
-        util::BeginInjectedCommands();
-        result =
-            GetDeviceTable(device)->WaitForFences(device, 1, &fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
-        util::EndInjectedCommands();
+        auto device_table = GetInjectedDeviceCalls(device);
+        auto injected     = device_table.Open();
+        result            = injected->WaitForFences(device, 1, &fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
         GFXRECON_ASSERT(result == VK_SUCCESS);
     }
 
@@ -4375,14 +4284,16 @@ VkResult VulkanReplayConsumerBase::OverrideQueueSubmit(PFN_vkQueueSubmit        
 
     if (options_.idle_before_submit)
     {
-        GetDeviceTable(device_info->handle)->DeviceWaitIdle(device_info->handle);
+        auto device_table = GetInjectedDeviceCalls(device_info->handle);
+        auto injected     = device_table.Open();
+        injected->DeviceWaitIdle(device_info->handle);
     }
 
     VulkanSubmitJobPlan plan;
 
     if (options_.isolate_render_passes)
     {
-        auto& command_splitter = GetDeviceCommandSplitter(device_info);
+        auto& command_splitter = GetDeviceCommandBufferUtil(device_info);
         plan.Push(0,
                   [&command_splitter, &current_submits_span, queue_info](
                       const std::span<graphics::VulkanSemaphore> wait_semaphores) {
@@ -4532,9 +4443,8 @@ VkResult VulkanReplayConsumerBase::OverrideQueueSubmit(PFN_vkQueueSubmit        
 
     if (options_.dumping_resources && resource_dumper_->MustDumpQueueSubmitIndex(index))
     {
-        auto* device_table = GetDeviceTable(queue_info->handle);
-        GFXRECON_ASSERT(device_table != nullptr);
-        resource_dumper_->QueueSubmit(current_submits_span, *device_table, queue_info, fence, index);
+        resource_dumper_->QueueSubmit(
+            current_submits_span, GetInjectedDeviceCalls(queue_info->handle), queue_info, fence, index);
     }
     else
     {
@@ -4549,8 +4459,9 @@ VkResult VulkanReplayConsumerBase::OverrideQueueSubmit(PFN_vkQueueSubmit        
 
     if ((options_.sync_queue_submissions) && (result == VK_SUCCESS))
     {
-        util::MarkInjectedCommandsHelper mark_injected_commands_helper;
-        event_result      = GetDeviceTable(queue_info->handle)->QueueWaitIdle(queue_info->handle);
+        auto device_table = GetInjectedDeviceCalls(queue_info->handle);
+        auto injected     = device_table.Open();
+        event_result      = injected->QueueWaitIdle(queue_info->handle);
         completion_source = GFXR_REPLAY_QUEUE_SUBMIT_COMPLETION_SOURCE_QUEUE_IDLE;
     }
 
@@ -4582,8 +4493,6 @@ VkResult VulkanReplayConsumerBase::OverrideQueueSubmit(PFN_vkQueueSubmit        
 
     if (screenshot_handler_ != nullptr)
     {
-        util::BeginInjectedCommands();
-
         VulkanCommandBufferInfo* frame_boundary_command_buffer_info = nullptr;
         for (uint32_t i = 0; i < submitCount; ++i)
         {
@@ -4609,8 +4518,6 @@ VkResult VulkanReplayConsumerBase::OverrideQueueSubmit(PFN_vkQueueSubmit        
                 }
             }
         }
-
-        util::EndInjectedCommands();
     }
 
     fps_info_->SetFirstSubmitDone(true);
@@ -4665,14 +4572,16 @@ VkResult VulkanReplayConsumerBase::OverrideQueueSubmit2(PFN_vkQueueSubmit2      
 
     if (options_.idle_before_submit)
     {
-        GetDeviceTable(device_info->handle)->DeviceWaitIdle(device_info->handle);
+        auto device_table = GetInjectedDeviceCalls(device_info->handle);
+        auto injected     = device_table.Open();
+        injected->DeviceWaitIdle(device_info->handle);
     }
 
     VulkanSubmitJobPlan plan;
 
     if (options_.isolate_render_passes)
     {
-        auto& command_splitter = GetDeviceCommandSplitter(device_info);
+        auto& command_splitter = GetDeviceCommandBufferUtil(device_info);
         plan.Push(0,
                   [&command_splitter, &current_submits_span, queue_info](
                       const std::span<graphics::VulkanSemaphore> wait_semaphores) {
@@ -4829,9 +4738,8 @@ VkResult VulkanReplayConsumerBase::OverrideQueueSubmit2(PFN_vkQueueSubmit2      
 
     if (options_.dumping_resources && resource_dumper_->MustDumpQueueSubmitIndex(index))
     {
-        auto* device_table = GetDeviceTable(queue_info->handle);
-        GFXRECON_ASSERT(device_table != nullptr);
-        resource_dumper_->QueueSubmit2(current_submits_span, *device_table, queue_info, fence, index);
+        resource_dumper_->QueueSubmit2(
+            current_submits_span, GetInjectedDeviceCalls(queue_info->handle), queue_info, fence, index);
     }
     else
     {
@@ -4846,8 +4754,9 @@ VkResult VulkanReplayConsumerBase::OverrideQueueSubmit2(PFN_vkQueueSubmit2      
 
     if ((options_.sync_queue_submissions) && (result == VK_SUCCESS))
     {
-        util::MarkInjectedCommandsHelper mark_injected_commands_helper;
-        event_result      = GetDeviceTable(queue_info->handle)->QueueWaitIdle(queue_info->handle);
+        auto device_table = GetInjectedDeviceCalls(queue_info->handle);
+        auto injected     = device_table.Open();
+        event_result      = injected->QueueWaitIdle(queue_info->handle);
         completion_source = GFXR_REPLAY_QUEUE_SUBMIT_COMPLETION_SOURCE_QUEUE_IDLE;
     }
 
@@ -4881,8 +4790,6 @@ VkResult VulkanReplayConsumerBase::OverrideQueueSubmit2(PFN_vkQueueSubmit2      
     // Check whether any of the submitted command buffers are frame boundaries.
     if (screenshot_handler_ != nullptr)
     {
-        util::BeginInjectedCommands();
-
         bool is_frame_boundary = false;
         for (uint32_t i = 0; i < submitCount; ++i)
         {
@@ -4907,8 +4814,6 @@ VkResult VulkanReplayConsumerBase::OverrideQueueSubmit2(PFN_vkQueueSubmit2      
                 }
             }
         }
-
-        util::EndInjectedCommands();
     }
 
     fps_info_->SetFirstSubmitDone(true);
@@ -5432,8 +5337,6 @@ VkResult VulkanReplayConsumerBase::OverrideAllocateDescriptorSets(
 
         if ((original_result >= 0) && (result == VK_ERROR_OUT_OF_POOL_MEMORY))
         {
-            util::BeginInjectedCommands();
-
             // Handle case where replay runs out of descriptor pool memory when capture did not by creating a new
             // descriptor pool and attempting the allocation a second time.
             VkDescriptorPool new_pool  = VK_NULL_HANDLE;
@@ -5457,8 +5360,9 @@ VkResult VulkanReplayConsumerBase::OverrideAllocateDescriptorSets(
                 create_info.pNext = &inline_uniform_block;
             }
 
-            result = GetDeviceTable(device_info->handle)
-                         ->CreateDescriptorPool(device_info->handle, &create_info, nullptr, &new_pool);
+            auto device_table = GetInjectedDeviceCalls(device_info->handle);
+            auto injected     = device_table.Open();
+            result            = injected->CreateDescriptorPool(device_info->handle, &create_info, nullptr, &new_pool);
 
             if (result == VK_SUCCESS)
             {
@@ -5480,8 +5384,6 @@ VkResult VulkanReplayConsumerBase::OverrideAllocateDescriptorSets(
 
                 result = func(device_info->handle, &modified_allocate_info, pDescriptorSets->GetHandlePointer());
             }
-
-            util::EndInjectedCommands();
         }
 
         // The information gathered here is only relevant when dumping or for portability-features
@@ -5732,7 +5634,7 @@ void VulkanReplayConsumerBase::OverrideFreeCommandBuffers(PFN_vkFreeCommandBuffe
     if (options_.isolate_render_passes)
     {
         auto command_buffers = std::span(pCommandBuffers->GetHandlePointer(), command_buffer_count);
-        GetDeviceCommandSplitter(device_info).FreeCommandBuffers(command_pool_info->handle, command_buffers);
+        GetDeviceCommandBufferUtil(device_info).FreeCommandBuffers(command_pool_info->handle, command_buffers);
     }
 
     const VkCommandBuffer* in_pCommandBuffers = pCommandBuffers->GetHandlePointer();
@@ -5796,8 +5698,9 @@ VkResult VulkanReplayConsumerBase::OverrideAllocateMemory(
             // allocationSize needs to be equal to VkMemoryDedicatedAllocateInfo::image VkMemoryRequirements::size
             VkMemoryRequirements memory_requirements = {};
             VkDevice             device              = device_info->handle;
-            GetDeviceTable(device)->GetImageMemoryRequirements(
-                device, dedicated_alloc_info->image, &memory_requirements);
+            auto                 device_table        = GetInjectedDeviceCalls(device);
+            auto                 injected            = device_table.Open();
+            injected->GetImageMemoryRequirements(device, dedicated_alloc_info->image, &memory_requirements);
             modified_allocate_info->allocationSize = memory_requirements.size;
         }
 
@@ -5806,10 +5709,11 @@ VkResult VulkanReplayConsumerBase::OverrideAllocateMemory(
         {
             // allocationSize needs to be equal to VkAndroidHardwareBufferPropertiesANDROID::allocationSize
             VkAndroidHardwareBufferPropertiesANDROID properties = {};
-            properties.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
-            VkDevice device  = device_info->handle;
-            GetDeviceTable(device)->GetAndroidHardwareBufferPropertiesANDROID(
-                device, import_ahb_info->buffer, &properties);
+            properties.sType      = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
+            VkDevice device       = device_info->handle;
+            auto     device_table = GetInjectedDeviceCalls(device);
+            auto     injected     = device_table.Open();
+            injected->GetAndroidHardwareBufferPropertiesANDROID(device, import_ahb_info->buffer, &properties);
             modified_allocate_info->allocationSize = properties.allocationSize;
         }
 #endif
@@ -6204,8 +6108,9 @@ VkResult VulkanReplayConsumerBase::OverrideBindImageMemory(PFN_vkBindImageMemory
     if (image_info->external_format || image_info->external_memory_android)
     {
         VkMemoryRequirements image_mem_reqs;
-        GetDeviceTable(device_info->handle)
-            ->GetImageMemoryRequirements(device_info->handle, image_info->handle, &image_mem_reqs);
+        auto                 device_table = GetInjectedDeviceCalls(device_info->handle);
+        auto                 injected     = device_table.Open();
+        injected->GetImageMemoryRequirements(device_info->handle, image_info->handle, &image_mem_reqs);
         image_info->size = image_mem_reqs.size;
     }
 
@@ -6742,8 +6647,9 @@ VulkanReplayConsumerBase::OverrideCreateImage(PFN_vkCreateImage                 
         if (!image_info->external_memory_android && !image_info->external_format)
         {
             VkMemoryRequirements image_mem_reqs;
-            GetDeviceTable(device_info->handle)
-                ->GetImageMemoryRequirements(device_info->handle, *replay_image, &image_mem_reqs);
+            auto                 device_table = GetInjectedDeviceCalls(device_info->handle);
+            auto                 injected     = device_table.Open();
+            injected->GetImageMemoryRequirements(device_info->handle, *replay_image, &image_mem_reqs);
             image_info->size = image_mem_reqs.size;
         }
     }
@@ -8336,7 +8242,7 @@ VkResult VulkanReplayConsumerBase::OverrideCreateSwapchainKHR(
                                                 &modified_create_info,
                                                 GetAllocationCallbacks(pAllocator),
                                                 pSwapchain,
-                                                GetDeviceTable(device_info->handle));
+                                                GetInjectedDeviceCalls(device_info->handle));
     }
     else
     {
@@ -8619,9 +8525,6 @@ VkResult VulkanReplayConsumerBase::OverrideAcquireNextImageKHR(PFN_vkAcquireNext
         if (swapchain_image_tracker_.RetrievePreAcquiredImage(
                 swapchain, captured_index, &preacquire_semaphore, &preacquire_fence))
         {
-            auto table = GetDeviceTable(device);
-            assert(table != nullptr);
-
             if (captured_index >= static_cast<uint32_t>(swapchain_info->acquired_indices.size()))
             {
                 swapchain_info->acquired_indices.resize(captured_index + 1);
@@ -8648,8 +8551,10 @@ VkResult VulkanReplayConsumerBase::OverrideAcquireNextImageKHR(PFN_vkAcquireNext
                 preacquire_fence = fence;
             }
 
-            table->DestroySemaphore(device, preacquire_semaphore, nullptr);
-            table->DestroyFence(device, preacquire_fence, nullptr);
+            auto device_table = GetInjectedDeviceCalls(device);
+            auto injected     = device_table.Open();
+            injected->DestroySemaphore(device, preacquire_semaphore, nullptr);
+            injected->DestroyFence(device, preacquire_fence, nullptr);
         }
         else
         {
@@ -8742,9 +8647,6 @@ VkResult VulkanReplayConsumerBase::OverrideAcquireNextImage2KHR(
         if (swapchain_image_tracker_.RetrievePreAcquiredImage(
                 replay_acquire_info->swapchain, captured_index, &preacquire_semaphore, &preacquire_fence))
         {
-            auto table = GetDeviceTable(device);
-            assert(table != nullptr);
-
             if (captured_index >= static_cast<uint32_t>(swapchain_info->acquired_indices.size()))
             {
                 swapchain_info->acquired_indices.resize(captured_index + 1);
@@ -8774,8 +8676,10 @@ VkResult VulkanReplayConsumerBase::OverrideAcquireNextImage2KHR(
                 preacquire_fence = replay_acquire_info->fence;
             }
 
-            table->DestroySemaphore(device, preacquire_semaphore, nullptr);
-            table->DestroyFence(device, preacquire_fence, nullptr);
+            auto device_table = GetInjectedDeviceCalls(device);
+            auto injected     = device_table.Open();
+            injected->DestroySemaphore(device, preacquire_semaphore, nullptr);
+            injected->DestroyFence(device, preacquire_fence, nullptr);
         }
         else
         {
@@ -8870,22 +8774,26 @@ VulkanReplayConsumerBase::OverrideQueuePresentKHR(PFN_vkQueuePresentKHR         
 
     struct local_fence_t
     {
-        VkFence                            fence        = VK_NULL_HANDLE;
-        VkDevice                           device       = VK_NULL_HANDLE;
-        const graphics::VulkanDeviceTable* device_table = nullptr;
+        VkFence                                    fence  = VK_NULL_HANDLE;
+        VkDevice                                   device = VK_NULL_HANDLE;
+        const graphics::VulkanInjectedDeviceCalls& device_table;
 
-        local_fence_t(VkDevice d, const graphics::VulkanDeviceTable* t) : device(d), device_table(t)
+        local_fence_t() = delete;
+        local_fence_t(VkDevice d, const graphics::VulkanInjectedDeviceCalls& t) : device(d), device_table(t)
         {
             VkFenceCreateInfo fence_create_info = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
             fence_create_info.pNext             = nullptr;
             fence_create_info.flags             = 0;
-            VkResult result = device_table->CreateFence(device, &fence_create_info, nullptr, &fence);
+            auto     injected                   = device_table.Open();
+            VkResult result                     = injected->CreateFence(device, &fence_create_info, nullptr, &fence);
             GFXRECON_ASSERT(result == VK_SUCCESS);
         }
-        ~local_fence_t() { device_table->DestroyFence(device, fence, nullptr); }
+        ~local_fence_t()
+        {
+            auto injected = device_table.Open();
+            injected->DestroyFence(device, fence, nullptr);
+        }
     };
-
-    util::BeginInjectedCommands();
 
     if ((screenshot_handler_ != nullptr) && (screenshot_handler_->IsScreenshotFrame()))
     {
@@ -8924,24 +8832,25 @@ VulkanReplayConsumerBase::OverrideQueuePresentKHR(PFN_vkQueuePresentKHR         
                     VkDevice device = swapchain_info->device_info->handle;
                     GFXRECON_ASSERT(device);
 
-                    auto device_table = GetDeviceTable(device);
+                    auto device_table = GetInjectedDeviceCalls(device);
+                    auto injected     = device_table.Open();
 
                     // create a local fence
                     local_fence_t acquire_fence(device, device_table);
 
                     uint32_t replay_index = 0;
                     result                = swapchain_->AcquireNextImageKHR(original_result,
-                                                                            device_table->AcquireNextImageKHR,
-                                                                            swapchain_info->device_info,
-                                                                            swapchain_info,
-                                                                            std::numeric_limits<uint64_t>::max(),
-                                                                            VK_NULL_HANDLE,
-                                                                            acquire_fence.fence,
-                                                                            capture_image_index,
-                                                                            &replay_index);
+                                                             injected->AcquireNextImageKHR,
+                                                             swapchain_info->device_info,
+                                                             swapchain_info,
+                                                             std::numeric_limits<uint64_t>::max(),
+                                                             VK_NULL_HANDLE,
+                                                             acquire_fence.fence,
+                                                             capture_image_index,
+                                                             &replay_index);
                     GFXRECON_ASSERT((result == VK_SUCCESS) || (result == VK_SUBOPTIMAL_KHR));
 
-                    result = device_table->WaitForFences(
+                    result = injected->WaitForFences(
                         device, 1, &acquire_fence.fence, true, std::numeric_limits<uint64_t>::max());
                     GFXRECON_ASSERT(result == VK_SUCCESS);
 
@@ -9071,25 +8980,25 @@ VulkanReplayConsumerBase::OverrideQueuePresentKHR(PFN_vkQueuePresentKHR         
                     VkDevice device = swapchain_info->device_info->handle;
                     GFXRECON_ASSERT(device);
 
-                    auto device_table = GetDeviceTable(device);
-                    GFXRECON_ASSERT(device_table);
+                    auto device_table = GetInjectedDeviceCalls(device);
+                    auto injected     = device_table.Open();
 
                     // create a local fence
                     local_fence_t acquire_fence(device, device_table);
 
                     uint32_t replay_index = 0;
                     result                = swapchain_->AcquireNextImageKHR(original_result,
-                                                                            device_table->AcquireNextImageKHR,
-                                                                            swapchain_info->device_info,
-                                                                            swapchain_info,
-                                                                            std::numeric_limits<uint64_t>::max(),
-                                                                            VK_NULL_HANDLE,
-                                                                            acquire_fence.fence,
-                                                                            capture_image_index,
-                                                                            &replay_index);
+                                                             injected->AcquireNextImageKHR,
+                                                             swapchain_info->device_info,
+                                                             swapchain_info,
+                                                             std::numeric_limits<uint64_t>::max(),
+                                                             VK_NULL_HANDLE,
+                                                             acquire_fence.fence,
+                                                             capture_image_index,
+                                                             &replay_index);
                     GFXRECON_ASSERT((result == VK_SUCCESS) || (result == VK_SUBOPTIMAL_KHR));
 
-                    result = device_table->WaitForFences(
+                    result = injected->WaitForFences(
                         device, 1, &acquire_fence.fence, true, std::numeric_limits<uint64_t>::max());
                     GFXRECON_ASSERT(result == VK_SUCCESS);
 
@@ -9114,14 +9023,14 @@ VulkanReplayConsumerBase::OverrideQueuePresentKHR(PFN_vkQueuePresentKHR         
                         GFXRECON_ASSERT(instance_info != nullptr);
 
                         const graphics::VulkanInstanceTable* instance_table = GetInstanceTable(instance_info->handle);
-                        auto* device_table = GetDeviceTable(swapchain_info->device_info->handle);
+                        const auto injected_calls = GetInjectedDeviceCalls(swapchain_info->device_info->handle);
 
                         swapchain_->PresentImageAdHoc(swapchain_info->device_info,
                                                       nullptr,
                                                       override_img_info,
                                                       instance_info,
                                                       instance_table,
-                                                      device_table,
+                                                      injected_calls,
                                                       application_.get(),
                                                       options_.screenshot_scale);
                     }
@@ -9142,10 +9051,10 @@ VulkanReplayConsumerBase::OverrideQueuePresentKHR(PFN_vkQueuePresentKHR         
     if (options_.wait_before_present)
     {
         VkDevice device = MapHandle<VulkanDeviceInfo>(queue_info->parent_id, &CommonObjectInfoTable::GetVkDeviceInfo);
-        GetDeviceTable(device)->DeviceWaitIdle(device);
+        auto     device_table = GetInjectedDeviceCalls(device);
+        auto     injected     = device_table.Open();
+        injected->DeviceWaitIdle(device);
     }
-
-    util::EndInjectedCommands();
 
     // Only attempt to find imported or shadow semaphores if we know at least one around.
     if (!have_imported_semaphores_ && shadow_semaphores_.empty() && modified_present_info.swapchainCount != 0)
@@ -9811,7 +9720,7 @@ void VulkanReplayConsumerBase::OverrideCmdBuildAccelerationStructuresKHR(
     if (options_.dumping_resources)
     {
         resource_dumper_->OverrideCmdBuildAccelerationStructuresKHR(
-            command_buffer_info, *GetDeviceTable(device_info->handle), infoCount, pInfos, ppBuildRangeInfos);
+            command_buffer_info, GetInjectedDeviceCalls(device_info->handle), infoCount, pInfos, ppBuildRangeInfos);
     }
 
     if (UseAddressReplacement(device_info))
@@ -9819,8 +9728,19 @@ void VulkanReplayConsumerBase::OverrideCmdBuildAccelerationStructuresKHR(
         auto& address_tracker  = GetDeviceAddressTracker(device_info);
         auto& address_replacer = GetDeviceAddressReplacer(device_info);
 
-        address_replacer.ProcessCmdBuildAccelerationStructuresKHR(
-            command_buffer_info, infoCount, build_geometry_infos, build_range_infos, address_tracker);
+        // Dumping records the build into clones as well, and they need the same address patching before it
+        std::vector<VkCommandBuffer> clone_command_buffers;
+        if (options_.dumping_resources)
+        {
+            clone_command_buffers = resource_dumper_->GetWorkCommandBuffers(command_buffer);
+        }
+
+        address_replacer.ProcessCmdBuildAccelerationStructuresKHR(command_buffer_info,
+                                                                  infoCount,
+                                                                  build_geometry_infos,
+                                                                  build_range_infos,
+                                                                  address_tracker,
+                                                                  clone_command_buffers);
     }
 
     func(command_buffer, infoCount, build_geometry_infos, build_range_infos);
@@ -9841,7 +9761,7 @@ void VulkanReplayConsumerBase::OverrideCmdCopyAccelerationStructureKHR(
         const auto* src       = object_info_table_->GetVkAccelerationStructureKHRInfo(info_meta->src);
         const auto* dst       = object_info_table_->GetVkAccelerationStructureKHRInfo(info_meta->dst);
         resource_dumper_->HandleCmdCopyAccelerationStructureKHR(
-            *GetDeviceTable(device_info->handle), command_buffer_info, src, dst);
+            GetInjectedDeviceCalls(device_info->handle), command_buffer_info, src, dst);
     }
 
     VkCommandBuffer                     command_buffer = command_buffer_info->handle;
@@ -10007,13 +9927,13 @@ VkResult VulkanReplayConsumerBase::OverrideCreateRayTracingPipelinesKHR(
             created_pipelines = out_pPipelines;
         }
 
-        result = GetDeviceTable(device)->CreateRayTracingPipelinesKHR(device,
-                                                                      in_deferredOperation,
-                                                                      overridePipelineCache,
-                                                                      createInfoCount,
-                                                                      modified_create_infos.data(),
-                                                                      in_pAllocator,
-                                                                      created_pipelines);
+        result = func(device,
+                      in_deferredOperation,
+                      overridePipelineCache,
+                      createInfoCount,
+                      modified_create_infos.data(),
+                      in_pAllocator,
+                      created_pipelines);
 
         if ((result == VK_SUCCESS) || (result == VK_OPERATION_NOT_DEFERRED_KHR) ||
             (result == VK_PIPELINE_COMPILE_REQUIRED_EXT))
@@ -10066,13 +9986,13 @@ VkResult VulkanReplayConsumerBase::OverrideCreateRayTracingPipelinesKHR(
             created_pipelines = out_pPipelines;
         }
 
-        result = GetDeviceTable(device)->CreateRayTracingPipelinesKHR(device,
-                                                                      in_deferredOperation,
-                                                                      overridePipelineCache,
-                                                                      createInfoCount,
-                                                                      in_pCreateInfos,
-                                                                      in_pAllocator,
-                                                                      created_pipelines);
+        result = func(device,
+                      in_deferredOperation,
+                      overridePipelineCache,
+                      createInfoCount,
+                      in_pCreateInfos,
+                      in_pAllocator,
+                      created_pipelines);
 
         if ((result == VK_SUCCESS) || (result == VK_OPERATION_NOT_DEFERRED_KHR) ||
             (result == VK_PIPELINE_COMPILE_REQUIRED_EXT))
@@ -10128,11 +10048,18 @@ VulkanReplayConsumerBase::OverrideDeferredOperationJoinKHR(PFN_vkDeferredOperati
     VkDevice               device             = device_info->handle;
     VkDeferredOperationKHR deferred_operation = deferred_operation_info->handle;
 
-    PFN_vkGetDeferredOperationMaxConcurrencyKHR vkGetDeferredOperationMaxConcurrencyKHR =
-        GetDeviceTable(device)->GetDeferredOperationMaxConcurrencyKHR;
+    uint32_t max_concurrency;
+    {
+        auto device_table = GetInjectedDeviceCalls(device);
+        auto injected     = device_table.Open();
 
-    uint32_t max_threads  = std::thread::hardware_concurrency();
-    uint32_t thread_count = std::min(vkGetDeferredOperationMaxConcurrencyKHR(device, deferred_operation), max_threads);
+        PFN_vkGetDeferredOperationMaxConcurrencyKHR vkGetDeferredOperationMaxConcurrencyKHR =
+            injected->GetDeferredOperationMaxConcurrencyKHR;
+        max_concurrency = vkGetDeferredOperationMaxConcurrencyKHR(device, deferred_operation);
+    }
+
+    uint32_t                       max_threads                  = std::thread::hardware_concurrency();
+    uint32_t                       thread_count                 = std::min(max_concurrency, max_threads);
     std::atomic_bool               deferred_operation_completed = false;
     std::vector<std::future<void>> deferred_operation_joins;
 
@@ -10445,7 +10372,7 @@ VkResult VulkanReplayConsumerBase::OverrideBeginCommandBuffer(
     {
         auto* device_info = GetObjectInfoTable().GetVkDeviceInfo(command_buffer_info->parent_id);
         GFXRECON_ASSERT(device_info != nullptr);
-        GetDeviceCommandSplitter(device_info).BeginCommandBuffer(command_buffer_info);
+        GetDeviceCommandBufferUtil(device_info).BeginCommandBuffer(command_buffer_info);
     }
 
     ClearCommandBufferInfo(command_buffer_info);
@@ -10470,8 +10397,11 @@ VkResult VulkanReplayConsumerBase::OverrideBeginCommandBuffer(
     {
         const VulkanDeviceInfo* device = GetObjectInfoTable().GetVkDeviceInfo(command_buffer_info->parent_id);
 
-        res = resource_dumper_->BeginCommandBuffer(
-            index, command_buffer_info, GetDeviceTable(device->handle), GetInstanceTable(device->parent), begin_info);
+        res = resource_dumper_->BeginCommandBuffer(index,
+                                                   command_buffer_info,
+                                                   GetInjectedDeviceCalls(device->handle),
+                                                   GetInstanceTable(device->parent),
+                                                   begin_info);
     }
 
     if (res == VK_SUCCESS)
@@ -10501,7 +10431,7 @@ VkResult VulkanReplayConsumerBase::OverrideResetCommandBuffer(PFN_vkResetCommand
     if (options_.isolate_render_passes)
     {
         auto* device_info = GetObjectInfoTable().GetVkDeviceInfo(command_buffer_info->parent_id);
-        GetDeviceCommandSplitter(device_info).ResetCommandBuffer(command_buffer_info);
+        GetDeviceCommandBufferUtil(device_info).ResetCommandBuffer(command_buffer_info);
     }
 
     return result;
@@ -10721,26 +10651,23 @@ void VulkanReplayConsumerBase::MaybeInjectExecutionBarrier(const VulkanCommandBu
         return;
     }
 
-    util::BeginInjectedCommands();
-
     const VulkanDeviceInfo* device_info = GetObjectInfoTable().GetVkDeviceInfo(command_buffer_info->parent_id);
     GFXRECON_ASSERT(device_info != nullptr);
-    const graphics::VulkanDeviceTable* device_table = GetDeviceTable(device_info->handle);
-    GFXRECON_ASSERT(device_table != nullptr);
+    const auto device_table = GetInjectedDeviceCalls(device_info->handle);
+    auto       injected     = device_table.Open();
 
     // Make sure graphics work before this barrier is completed before doing other graphics work.
-    device_table->CmdPipelineBarrier(command_buffer_info->handle,
-                                     VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
-                                     VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
-                                     0,
-                                     0,
-                                     nullptr,
-                                     0,
-                                     nullptr,
-                                     0,
-                                     nullptr);
-
-    util::EndInjectedCommands();
+    injected.InsertLabel(command_buffer_info->handle, "Serialize rendering");
+    injected->CmdPipelineBarrier(command_buffer_info->handle,
+                                 VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                                 VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                                 0,
+                                 0,
+                                 nullptr,
+                                 0,
+                                 nullptr,
+                                 0,
+                                 nullptr);
 }
 
 std::vector<format::HandleId> VulkanReplayConsumerBase::GetRenderPassAttachmentImageViewIds(
@@ -10779,7 +10706,7 @@ void VulkanReplayConsumerBase::OverrideCmdBeginRenderPass(
     if (options_.isolate_render_passes)
     {
         VulkanDeviceInfo* device_info = GetObjectInfoTable().GetVkDeviceInfo(command_buffer_info->parent_id);
-        GetDeviceCommandSplitter(device_info).SplitCommandBuffer(command_buffer_info);
+        GetDeviceCommandBufferUtil(device_info).SplitCommandBuffer(command_buffer_info);
     }
 
     MaybeInjectExecutionBarrier(command_buffer_info);
@@ -10815,7 +10742,7 @@ void VulkanReplayConsumerBase::OverrideCmdBeginRenderPass2(
     if (options_.isolate_render_passes)
     {
         VulkanDeviceInfo* device_info = GetObjectInfoTable().GetVkDeviceInfo(command_buffer_info->parent_id);
-        GetDeviceCommandSplitter(device_info).SplitCommandBuffer(command_buffer_info);
+        GetDeviceCommandBufferUtil(device_info).SplitCommandBuffer(command_buffer_info);
     }
 
     MaybeInjectExecutionBarrier(command_buffer_info);
@@ -10893,7 +10820,7 @@ void VulkanReplayConsumerBase::OverrideCmdEndRenderPass(PFN_vkCmdEndRenderPass  
     if (options_.isolate_render_passes)
     {
         VulkanDeviceInfo* device_info = GetObjectInfoTable().GetVkDeviceInfo(command_buffer_info->parent_id);
-        GetDeviceCommandSplitter(device_info).SplitCommandBuffer(command_buffer_info);
+        GetDeviceCommandBufferUtil(device_info).SplitCommandBuffer(command_buffer_info);
     }
 }
 
@@ -10913,7 +10840,7 @@ void VulkanReplayConsumerBase::OverrideCmdEndRenderPass2(
     if (options_.isolate_render_passes)
     {
         VulkanDeviceInfo* device_info = GetObjectInfoTable().GetVkDeviceInfo(command_buffer_info->parent_id);
-        GetDeviceCommandSplitter(device_info).SplitCommandBuffer(command_buffer_info);
+        GetDeviceCommandBufferUtil(device_info).SplitCommandBuffer(command_buffer_info);
     }
 }
 
@@ -10927,7 +10854,7 @@ void VulkanReplayConsumerBase::OverrideCmdBeginRendering(
     if (options_.isolate_render_passes)
     {
         VulkanDeviceInfo* device_info = GetObjectInfoTable().GetVkDeviceInfo(command_buffer_info->parent_id);
-        GetDeviceCommandSplitter(device_info).SplitCommandBuffer(command_buffer_info);
+        GetDeviceCommandBufferUtil(device_info).SplitCommandBuffer(command_buffer_info);
     }
 
     MaybeInjectExecutionBarrier(command_buffer_info);
@@ -10986,7 +10913,7 @@ void VulkanReplayConsumerBase::OverrideCmdEndRendering(PFN_vkCmdEndRendering    
     if (options_.isolate_render_passes)
     {
         VulkanDeviceInfo* device_info = GetObjectInfoTable().GetVkDeviceInfo(command_buffer_info->parent_id);
-        GetDeviceCommandSplitter(device_info).SplitCommandBuffer(command_buffer_info);
+        GetDeviceCommandBufferUtil(device_info).SplitCommandBuffer(command_buffer_info);
     }
 }
 
@@ -11263,12 +11190,8 @@ void VulkanReplayConsumerBase::OverrideFrameBoundaryANDROID(PFN_vkFrameBoundaryA
 {
     GFXRECON_ASSERT(device_info != nullptr);
 
-    const graphics::VulkanDeviceTable* device_table = GetDeviceTable(device_info->handle);
-
     if (screenshot_handler_ != nullptr && !options_.screenshot_ignore_frameBoundaryAndroid)
     {
-        util::BeginInjectedCommands();
-
         if (screenshot_handler_->IsScreenshotFrame() && image_info != nullptr)
         {
             const std::string filename_prefix =
@@ -11292,7 +11215,7 @@ void VulkanReplayConsumerBase::OverrideFrameBoundaryANDROID(PFN_vkFrameBoundaryA
 
             screenshot_handler_->WriteImage(filename_prefix,
                                             device_info,
-                                            device_table,
+                                            GetInjectedDeviceCalls(device_info->handle),
                                             memory_properties,
                                             device_info->allocator.get(),
                                             image_info->handle,
@@ -11305,8 +11228,6 @@ void VulkanReplayConsumerBase::OverrideFrameBoundaryANDROID(PFN_vkFrameBoundaryA
         }
 
         screenshot_handler_->EndFrame();
-
-        util::EndInjectedCommands();
     }
 
     if (options_.swapchain_option == util::SwapchainOption::kVirtual)
@@ -11322,16 +11243,14 @@ void VulkanReplayConsumerBase::OverrideFrameBoundaryANDROID(PFN_vkFrameBoundaryA
 
         const graphics::VulkanInstanceTable* instance_table = GetInstanceTable(instance_info->handle);
 
-        util::BeginInjectedCommands();
         swapchain_->PresentImageAdHoc(device_info,
                                       semaphore_info,
                                       image_info,
                                       instance_info,
                                       instance_table,
-                                      device_table,
+                                      GetInjectedDeviceCalls(device_info->handle),
                                       application_.get(),
                                       {});
-        util::EndInjectedCommands();
     }
     else
     {
@@ -11792,7 +11711,11 @@ VkResult VulkanReplayConsumerBase::CreateSwapchainImage(const VulkanDeviceInfo* 
         VulkanResourceAllocator::MemoryData allocator_memory_data = 0;
         VkMemoryRequirements                memory_reqs;
 
-        GetDeviceTable(device_info->handle)->GetImageMemoryRequirements(device_info->handle, *image, &memory_reqs);
+        {
+            auto device_table = GetInjectedDeviceCalls(device_info->handle);
+            auto injected     = device_table.Open();
+            injected->GetImageMemoryRequirements(device_info->handle, *image, &memory_reqs);
+        }
 
         // TODO - Move this and VulkanResourceInitializer::GetVkMemoryTypeIndex to common place
         // Can be any flag
@@ -11997,7 +11920,7 @@ VulkanAddressReplacer& VulkanReplayConsumerBase::GetDeviceAddressReplacer(const 
     auto [new_it, success] =
         device_address_replacers_.insert({ device_info,
                                            VulkanAddressReplacer(device_info,
-                                                                 GetDeviceTable(device_info->handle),
+                                                                 GetInjectedDeviceCalls(device_info->handle),
                                                                  GetInstanceTable(device_info->parent),
                                                                  *object_info_table_) });
     GFXRECON_ASSERT(success);
@@ -12011,26 +11934,28 @@ VulkanFrameWarmUp& VulkanReplayConsumerBase::GetDeviceFrameWarmUp(const VulkanDe
         return it->second;
     }
 
-    auto [new_it, success] = device_frame_warmups_.insert({ device_info,
-                                                            VulkanFrameWarmUp(device_info,
-                                                                              GetDeviceTable(device_info->handle),
-                                                                              GetInstanceTable(device_info->parent),
-                                                                              *object_info_table_,
-                                                                              options_.frame_warm_up_spirv_path,
-                                                                              options_.frame_warm_up_load) });
+    auto [new_it, success] =
+        device_frame_warmups_.insert({ device_info,
+                                       VulkanFrameWarmUp(device_info,
+                                                         GetInjectedDeviceCalls(device_info->handle),
+                                                         GetInstanceTable(device_info->parent),
+                                                         *object_info_table_,
+                                                         options_.frame_warm_up_spirv_path,
+                                                         options_.frame_warm_up_load) });
     GFXRECON_ASSERT(success);
     return new_it->second;
 }
 
-VulkanCommandSplitter& VulkanReplayConsumerBase::GetDeviceCommandSplitter(const VulkanDeviceInfo* device_info)
+VulkanCommandBufferUtil& VulkanReplayConsumerBase::GetDeviceCommandBufferUtil(const VulkanDeviceInfo* device_info)
 {
-    if (auto it = device_command_splitters_.find(device_info); it != device_command_splitters_.end())
+    if (auto it = device_command_buffer_utils_.find(device_info); it != device_command_buffer_utils_.end())
     {
         return it->second;
     }
 
-    auto [new_it, success] = device_command_splitters_.insert(
-        { device_info, VulkanCommandSplitter(device_info, GetDeviceTable(device_info->handle), object_info_table_) });
+    auto [new_it, success] = device_command_buffer_utils_.insert(
+        { device_info,
+          VulkanCommandBufferUtil(device_info, GetInjectedDeviceCalls(device_info->handle), object_info_table_) });
     GFXRECON_ASSERT(success);
     return new_it->second;
 }
@@ -12043,7 +11968,7 @@ VulkanSubmitJobExecutor& VulkanReplayConsumerBase::GetDeviceSubmitJobExecutor(co
     }
 
     auto [new_it, success] = device_submit_job_executors_.insert(
-        { device_info, VulkanSubmitJobExecutor(device_info, GetDeviceTable(device_info->handle)) });
+        { device_info, VulkanSubmitJobExecutor(device_info, GetInjectedDeviceCalls(device_info->handle)) });
     GFXRECON_ASSERT(success);
     return new_it->second;
 }
@@ -12119,14 +12044,13 @@ void VulkanReplayConsumerBase::Process_vkCmdPushDescriptorSetWithTemplateKHR(con
 
     if (options_.dumping_resources)
     {
-        resource_dumper_->Process_vkCmdPushDescriptorSetWithTemplateKHR(
-            call_info,
-            GetDeviceTable(in_commandBuffer)->CmdPushDescriptorSetWithTemplateKHR,
-            in_commandBuffer,
-            in_descriptorUpdateTemplate,
-            in_layout,
-            set,
-            pData);
+        resource_dumper_->Process_vkCmdPushDescriptorSetWithTemplateKHR(call_info,
+                                                                        GetInjectedDeviceCalls(in_commandBuffer),
+                                                                        in_commandBuffer,
+                                                                        in_descriptorUpdateTemplate,
+                                                                        in_layout,
+                                                                        set,
+                                                                        pData);
     }
 }
 
@@ -12158,7 +12082,7 @@ void VulkanReplayConsumerBase::Process_vkCmdPushDescriptorSetWithTemplate2KHR(
     if (options_.dumping_resources)
     {
         resource_dumper_->Process_vkCmdPushDescriptorSetWithTemplate2KHR(
-            call_info, GetDeviceTable(in_commandBuffer)->CmdPushDescriptorSetWithTemplate2KHR, in_commandBuffer, value);
+            call_info, GetInjectedDeviceCalls(in_commandBuffer), in_commandBuffer, value);
     }
 }
 
@@ -12265,7 +12189,7 @@ void VulkanReplayConsumerBase::ProcessVulkanCopyAccelerationStructuresCommand(
                 const auto* src = object_info_table_->GetVkAccelerationStructureKHRInfo(info_meta->src);
                 const auto* dst = object_info_table_->GetVkAccelerationStructureKHRInfo(info_meta->dst);
                 resource_dumper_->HandleCmdCopyAccelerationStructureKHR(
-                    *GetDeviceTable(device_info->handle), nullptr, src, dst);
+                    GetInjectedDeviceCalls(device_info->handle), nullptr, src, dst);
             }
         }
 
@@ -12300,7 +12224,7 @@ void VulkanReplayConsumerBase::ProcessVulkanBuildAccelerationStructuresCommand(
         if (options_.dumping_resources)
         {
             resource_dumper_->OverrideCmdBuildAccelerationStructuresKHR(
-                nullptr, *GetDeviceTable(device_info->handle), info_count, pInfos, ppRangeInfos);
+                nullptr, GetInjectedDeviceCalls(device_info->handle), info_count, pInfos, ppRangeInfos);
         }
 
         if (UseAddressReplacement(device_info))
@@ -12313,14 +12237,13 @@ void VulkanReplayConsumerBase::ProcessVulkanBuildAccelerationStructuresCommand(
         if (options_.dumping_resources)
         {
             ApiCallInfo call_info{ block_index_, 0 };
-            resource_dumper_->Process_vkCmdBuildAccelerationStructuresKHR(
-                call_info,
-                GetDeviceTable(device_info->handle)->CmdBuildAccelerationStructuresKHR,
-                VK_NULL_HANDLE,
-                info_count,
-                pInfos,
-                ppRangeInfos,
-                false);
+            resource_dumper_->Process_vkCmdBuildAccelerationStructuresKHR(call_info,
+                                                                          GetInjectedDeviceCalls(device_info->handle),
+                                                                          VK_NULL_HANDLE,
+                                                                          info_count,
+                                                                          pInfos,
+                                                                          ppRangeInfos,
+                                                                          false);
         }
     }
 }
@@ -12893,9 +12816,9 @@ void VulkanReplayConsumerBase::DestroyAssociatedPipelineCache(const VulkanDevice
             {
                 SavePipelineCache(id, itTracked->second);
             }
-            auto device_table = GetDeviceTable(device_info->handle);
-            device_table->DestroyPipelineCache(
-                itTracked->second.device_info->handle, itTracked->second.vk_cache, nullptr);
+            auto device_table = GetInjectedDeviceCalls(device_info->handle);
+            auto injected     = device_table.Open();
+            injected->DestroyPipelineCache(itTracked->second.device_info->handle, itTracked->second.vk_cache, nullptr);
             tracked_pipeline_caches_.erase(itTracked);
         }
     }
@@ -13610,10 +13533,11 @@ void VulkanReplayConsumerBase::SavePipelineCache(format::HandleId id, const Trac
     GFXRECON_ASSERT(tracked_cache.device_info != nullptr);
     GFXRECON_ASSERT(tracked_cache.vk_cache != VK_NULL_HANDLE);
 
-    auto device_table = GetDeviceTable(tracked_cache.device_info->handle);
+    auto device_table = GetInjectedDeviceCalls(tracked_cache.device_info->handle);
+    auto injected     = device_table.Open();
 
     size_t cacheSize = 0;
-    device_table->GetPipelineCacheData(tracked_cache.device_info->handle, tracked_cache.vk_cache, &cacheSize, nullptr);
+    injected->GetPipelineCacheData(tracked_cache.device_info->handle, tracked_cache.vk_cache, &cacheSize, nullptr);
     if (cacheSize == 0)
     {
         GFXRECON_LOG_INFO("Attempted to save an empty pipeline cache.");
@@ -13622,7 +13546,7 @@ void VulkanReplayConsumerBase::SavePipelineCache(format::HandleId id, const Trac
     }
 
     std::vector<char> buffer(cacheSize);
-    device_table->GetPipelineCacheData(
+    injected->GetPipelineCacheData(
         tracked_cache.device_info->handle, tracked_cache.vk_cache, &cacheSize, buffer.data());
 
     uint64_t writtenCacheSize = static_cast<uint64_t>(cacheSize);
@@ -13670,11 +13594,12 @@ VkPipelineCache VulkanReplayConsumerBase::CreateNewPipelineCache(const VulkanDev
         }
     }
 
-    auto device_table = GetDeviceTable(device_info->handle);
+    auto device_table = GetInjectedDeviceCalls(device_info->handle);
+    auto injected     = device_table.Open();
 
     VkPipelineCache pipelineCache;
     VkResult        result =
-        device_table->CreatePipelineCache(device_info->handle, &pipelineCacheCreateInfo, nullptr, &pipelineCache);
+        injected->CreatePipelineCache(device_info->handle, &pipelineCacheCreateInfo, nullptr, &pipelineCache);
 
     if (result != VK_SUCCESS)
     {
@@ -14157,13 +14082,11 @@ void VulkanReplayConsumerBase::MaybeInjectComputeTransferBarrier(
         return;
     }
 
-    util::BeginInjectedCommands();
-
     GFXRECON_ASSERT(command_buffer_info != nullptr);
     const VulkanDeviceInfo* device_info = GetObjectInfoTable().GetVkDeviceInfo(command_buffer_info->parent_id);
     GFXRECON_ASSERT(device_info != nullptr);
-    const graphics::VulkanDeviceTable* device_table = GetDeviceTable(device_info->handle);
-    GFXRECON_ASSERT(device_table != nullptr);
+    const auto device_table = GetInjectedDeviceCalls(device_info->handle);
+    auto       injected     = device_table.Open();
 
     VkMemoryBarrier memory_barrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
     memory_barrier.srcAccessMask   = VK_ACCESS_MEMORY_WRITE_BIT;
@@ -14175,10 +14098,9 @@ void VulkanReplayConsumerBase::MaybeInjectComputeTransferBarrier(
 
     // Make sure compute and transfer write operations before this barrier are completed
     // before doing other compute and transfer read/write operations.
-    device_table->CmdPipelineBarrier(
+    injected.InsertLabel(command_buffer_info->handle, "Serialize compute");
+    injected->CmdPipelineBarrier(
         command_buffer_info->handle, stages, stages, 0, 1, &memory_barrier, 0, nullptr, 0, nullptr);
-
-    util::EndInjectedCommands();
 }
 
 void VulkanReplayConsumerBase::OverrideCmdDispatch(PFN_vkCmdDispatch              func,
