@@ -158,7 +158,8 @@ jobs:
         submodules: 'recursive'
     - name: Run build script
       run: |
-        python3 scripts/build.py --skip-check-code-style --skip-tests --parallel 0 \
+        git config --global --add safe.directory "$PWD"
+        python3 scripts/build.py --skip-update-deps --skip-check-code-style --skip-tests --parallel 0 \
           --cmake-extra "CMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc" \
           --cmake-extra "LZ4_LIBRARY=/usr/lib/x86_64-linux-gnu/liblz4.a" \
           --cmake-extra "ZLIB_LIBRARY=/usr/lib/x86_64-linux-gnu/libz.a" \
