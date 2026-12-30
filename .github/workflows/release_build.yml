@@ -58,10 +58,40 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libx11-xcb-dev libxcb-keysyms1-dev libwayland-dev libxrandr-dev liblz4-dev libzstd-dev
+        sudo apt-get install -y libx11-xcb-dev libxcb-keysyms1-dev libwayland-dev libxrandr-dev liblz4-dev libzstd-dev zlib1g-dev
     - name: Run build script
       run: |
         python3 scripts/build.py --skip-check-code-style --skip-tests --parallel 0
+    - name: Build static gfxrecon-extract
+      run: |
+        # Build gfxrecon-extract statically so it runs on older Linux glibc
+        # (e.g. Ubuntu 22.04 / ab/ containers) without system lz4/zlib/zstd .so
+        # dependencies. Keep BUILD_STATIC=OFF because CMakeLists.txt skips
+        # find_package(ZLIB) (and therefore ZLIB::ZLIB / zlib decompression)
+        # when BUILD_STATIC=ON.
+        cmake -S . -B build-extract-static \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DPYTHON=python3 \
+          -DCHECK_CPP_CODE_STYLE=OFF \
+          -DRUN_TESTS=OFF \
+          -DGFXRECON_INCLUDE_TEST_APPS=OFF \
+          -DGENERATE_TEST_ARCHIVE=OFF \
+          -DBUILD_SHARED_LIBS=OFF \
+          -DCMAKE_FIND_LIBRARY_SUFFIXES=.a \
+          -DCMAKE_EXE_LINKER_FLAGS=-static \
+          -DZLIB_USE_STATIC_LIBS=ON \
+          -DLZ4_LIBRARY=/usr/lib/x86_64-linux-gnu/liblz4.a \
+          -DZLIB_LIBRARY=/usr/lib/x86_64-linux-gnu/libz.a \
+          -DZSTD_LIBRARY=/usr/lib/x86_64-linux-gnu/libzstd.a \
+          -DBUILD_WSI_XCB_SUPPORT=OFF \
+          -DBUILD_WSI_WAYLAND_SUPPORT=OFF \
+          -DBUILD_WSI_XLIB_SUPPORT=OFF
+        cmake --build build-extract-static --target gfxrecon-extract --parallel "$(nproc)"
+        strip build-extract-static/tools/extract/gfxrecon-extract
+        file build-extract-static/tools/extract/gfxrecon-extract
+        file build-extract-static/tools/extract/gfxrecon-extract | grep -q "statically linked"
+        build-extract-static/tools/extract/gfxrecon-extract --version
+        cp build-extract-static/tools/extract/gfxrecon-extract build/linux/x64/output/bin/gfxrecon-extract
     - name: Prepare artifacts
       run: |
         cp LICENSE.txt build/linux/x64/output/bin/
