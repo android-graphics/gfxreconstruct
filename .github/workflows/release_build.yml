@@ -71,15 +71,11 @@ jobs:
         # when BUILD_STATIC=ON.
         cmake -S . -B build-extract-static \
           -DCMAKE_BUILD_TYPE=Release \
-          -DPYTHON=python3 \
           -DCHECK_CPP_CODE_STYLE=OFF \
           -DRUN_TESTS=OFF \
           -DGFXRECON_INCLUDE_TEST_APPS=OFF \
-          -DGENERATE_TEST_ARCHIVE=OFF \
           -DBUILD_SHARED_LIBS=OFF \
-          -DCMAKE_FIND_LIBRARY_SUFFIXES=.a \
           -DCMAKE_EXE_LINKER_FLAGS=-static \
-          -DZLIB_USE_STATIC_LIBS=ON \
           -DLZ4_LIBRARY=/usr/lib/x86_64-linux-gnu/liblz4.a \
           -DZLIB_LIBRARY=/usr/lib/x86_64-linux-gnu/libz.a \
           -DZSTD_LIBRARY=/usr/lib/x86_64-linux-gnu/libzstd.a \
@@ -88,9 +84,7 @@ jobs:
           -DBUILD_WSI_XLIB_SUPPORT=OFF
         cmake --build build-extract-static --target gfxrecon-extract --parallel "$(nproc)"
         strip build-extract-static/tools/extract/gfxrecon-extract
-        file build-extract-static/tools/extract/gfxrecon-extract
         file build-extract-static/tools/extract/gfxrecon-extract | grep -q "statically linked"
-        build-extract-static/tools/extract/gfxrecon-extract --version
         cp build-extract-static/tools/extract/gfxrecon-extract build/linux/x64/output/bin/gfxrecon-extract
     - name: Prepare artifacts
       run: |
